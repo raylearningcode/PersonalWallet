@@ -65,6 +65,7 @@ export default defineConfig({
   resolve: { alias: { '@': path.resolve(__dirname, './src') } },
   test: {
     environment: 'jsdom',
+    env: { VITE_SUPABASE_URL: 'https://test.invalid', VITE_SUPABASE_ANON_KEY: 'test-only', VITE_GEMINI_API_KEY: '' },
     globals: true,
     setupFiles: './src/test/setup.ts',
     // Playwright specs live in e2e/ and are run by @playwright/test, not vitest
