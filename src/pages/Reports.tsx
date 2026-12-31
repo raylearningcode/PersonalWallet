@@ -10,7 +10,9 @@ import { Button } from '@/components/ui/button'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { calculateSavingsRate } from '@/lib/stats'
 import { useMoney, txAmountColor, txAmountSign } from '@/lib/currency'
-import { getCategoryInsights } from '@/lib/financeOs'
+import { incomeTotal, involvesWallet, isInternalChange, isSpending, spendingAllocation, spendingAmount, spendingTotal, sumMoney, transactionsCsv } from '@/lib/activity'
+import { parseCurrencyAmount } from '@/lib/numberInput'
+import { getCategoryInsights, getWalletBalances } from '@/lib/financeOs'
 import { todayLocal, toLocalDateStr } from '@/lib/utils'
 import { ChevronLeft, ChevronRight, Download, Upload, FileText, FileDown, TrendingUp, TrendingDown, X } from 'lucide-react'
 import { generateReportHTML, downloadPDF, escapeHtml } from '@/lib/pdfExport'
@@ -34,7 +36,7 @@ function getRangeBounds(range: ReportRange, periodDate: Date, allTxDates?: strin
   if (range === 'all') {
     if (allTxDates && allTxDates.length > 0) {
       const sorted = [...allTxDates].sort()
-      return { start: new Date(sorted[0]), end: new Date(Date.now() + 86_400_000) }
+      return { start: new Date(sorted[0] + 'T00:00:00'), end: new Date(Date.now() + 86_400_000) }
     }
     return { start: new Date(0), end: new Date(Date.now() + 86_400_000) }
   }
@@ -57,6 +59,12 @@ function getRangeBounds(range: ReportRange, periodDate: Date, allTxDates?: strin
   end.setDate(periodDate.getDate() + 1)
   end.setHours(0, 0, 0, 0)
   return { start, end }
+}
+
+function nextLocalDay(date: string) {
+  const end = new Date(date + 'T00:00:00')
+  end.setDate(end.getDate() + 1)
+  return end
 }
 
 function addPeriod(date: Date, range: ReportRange, direction: -1 | 1) {
@@ -135,7 +143,7 @@ export function Reports() {
   const customBounds = useMemo(() => range === 'custom'
     ? {
         start: new Date(`${customFrom}T00:00:00`),
-        end: new Date(`${customTo}T23:59:59.999`),
+        end: nextLocalDay(customTo),
       }
     : null, [range, customFrom, customTo])
   const rangeStart = customBounds?.start ?? boundsStart
@@ -143,65 +151,64 @@ export function Reports() {
   const daysInRange = Math.max(1, Math.round((rangeEnd.getTime() - rangeStart.getTime()) / 86400000))
   const periodLabel = range === 'custom' ? `${customFrom} → ${customTo}` : formatPeriodLabel(range, periodDate)
 
-  const internalMovesTx = useMemo(() => transactions.filter(tx => {
-    if (!tx.is_system_generated) return false
-    const txDate = new Date(tx.date)
-    return txDate >= rangeStart && txDate < rangeEnd
-  }), [rangeEnd, rangeStart, transactions])
+  const first = toLocalDateStr(rangeStart)
+  const after = toLocalDateStr(rangeEnd)
+  const scope = useMemo(() => transactions.filter(t => involvesWallet(t, selectedWalletId)), [transactions, selectedWalletId])
+  const periodRows = useMemo(() => scope.filter(t => t.date >= first && t.date < after), [scope, first, after])
+  const internalMovesTx = periodRows.filter(isInternalChange)
+  const rangeTx = useMemo(() => periodRows.filter(t => !isInternalChange(t)), [periodRows])
 
-  const rangeTx = useMemo(() => transactions.filter(tx => {
-    if (tx.is_system_generated) return false
-    const txDate = new Date(tx.date)
-    const inRange = txDate >= rangeStart && txDate < rangeEnd
-    const inWallet = !selectedWalletId || tx.wallet_id === selectedWalletId
-    return inRange && inWallet
-  }), [rangeEnd, rangeStart, transactions, selectedWalletId])
-
-  const prevDate = useMemo(() => range === 'custom' ? periodDate : addPeriod(periodDate, range, -1), [periodDate, range])
-  const { start: prevStart, end: prevEnd } = useMemo(() => getRangeBounds(range, prevDate, allTxDates), [prevDate, range, allTxDates])
-  const prevRangeTx = useMemo(() => transactions.filter(tx => {
-    const txDate = new Date(tx.date)
-    return txDate >= prevStart && txDate < prevEnd
-  }), [prevEnd, prevStart, transactions])
+  const prevRangeTx = useMemo(() => {
+    if (range === 'all') return []
+    let { start, end } = getRangeBounds(range, addPeriod(periodDate, range, -1))
+    if (range === 'custom') {
+      end = rangeStart
+      start = new Date(end)
+      start.setDate(start.getDate() - daysInRange)
+    }
+    const from = toLocalDateStr(start), to = toLocalDateStr(end)
+    return scope.filter(t => t.date >= from && t.date < to)
+  }, [scope, range, periodDate, rangeStart, daysInRange])
 
   const incomeTx = useMemo(() => rangeTx.filter(tx => tx.type === 'income'), [rangeTx])
-  const expenseTx = useMemo(() => rangeTx.filter(tx => tx.type !== 'income' && tx.type !== 'transfer'), [rangeTx])
+  const expenseTx = useMemo(() => rangeTx.filter(isSpending), [rangeTx])
   const activeTx = mode === 'income' ? incomeTx : expenseTx
-
-  const totalIncome = useMemo(() => incomeTx.reduce((sum, tx) => sum + tx.amount, 0), [incomeTx])
-  const totalExpenses = useMemo(() => expenseTx.reduce((sum, tx) => sum + tx.amount, 0), [expenseTx])
+  const totalIncome = incomeTotal(incomeTx)
+  const totalExpenses = spendingTotal(expenseTx, selectedWalletId)
   const savingsRate = calculateSavingsRate(totalIncome, totalExpenses)
-  const { prevTotalIncome, prevTotalExpenses } = useMemo(() => ({
-    prevTotalIncome: prevRangeTx.filter(tx => tx.type === 'income').reduce((sum, tx) => sum + tx.amount, 0),
-    prevTotalExpenses: prevRangeTx.filter(tx => tx.type !== 'income' && tx.type !== 'transfer').reduce((sum, tx) => sum + tx.amount, 0),
-  }), [prevRangeTx])
+  const prevTotalIncome = incomeTotal(prevRangeTx)
+  const prevTotalExpenses = spendingTotal(prevRangeTx, selectedWalletId)
   const incomeDiff = diffLabel(totalIncome, prevTotalIncome)
   const expenseDiff = diffLabel(totalExpenses, prevTotalExpenses)
+  const scopedAmount = (tx: typeof rangeTx[number]) => isSpending(tx) ? spendingAmount(tx, selectedWalletId) : tx.amount
 
-  const categoryTotals = useMemo(() => {
-    const map: Record<string, number> = {}
-    activeTx.forEach(tx => {
-      map[tx.category] = (map[tx.category] || 0) + tx.amount
-    })
-    return Object.entries(map).sort((a, b) => b[1] - a[1])
-  }, [activeTx])
+  const { categoryTotals, categoryCounts, unknown } = useMemo(() => {
+    const totals = new Map<string, number>()
+    const categoryCounts: Record<string, number> = Object.create(null)
+    let unknown = 0
+    for (const tx of activeTx) {
+      const names = new Set(tx.split_portions?.length ? tx.split_portions.map(p => p.category) : [tx.category])
+      for (const name of names) {
+        const amount = tx.type === 'income' ? tx.amount : spendingAllocation(tx, selectedWalletId, name)
+        if (amount === null) { unknown++; break }
+        if (!amount) continue
+        totals.set(name, sumMoney([totals.get(name) ?? 0, amount]))
+        categoryCounts[name] = (categoryCounts[name] ?? 0) + 1
+      }
+    }
+    return { categoryTotals: [...totals].sort((a, b) => b[1] - a[1]), categoryCounts, unknown }
+  }, [activeTx, selectedWalletId])
 
-  const categoryCounts = useMemo(() => {
-    const map: Record<string, number> = {}
-    activeTx.forEach(tx => { map[tx.category] = (map[tx.category] || 0) + 1 })
-    return map
-  }, [activeTx])
-
-  const filteredTx = useMemo(() => {
-    if (!selectedCategory) return []
-    return activeTx.filter(tx => tx.category === selectedCategory).sort((a, b) => b.date.localeCompare(a.date))
-  }, [activeTx, selectedCategory])
+  const categoryAmount = (tx: typeof rangeTx[number]) => tx.type === 'income'
+    ? tx.category === selectedCategory ? tx.amount : 0
+    : spendingAmount(tx, selectedWalletId, selectedCategory ?? undefined)
+  const filteredTx = selectedCategory ? activeTx.filter(t => categoryAmount(t) > 0).sort((a, b) => b.date.localeCompare(a.date)) : []
   // Prefer each category's configured color; fall back to the fixed palette
   const colorOf = (name: string, index: number) =>
     categories.find(c => c.name === name)?.color || categoryColors[index % categoryColors.length]
-  const activeTotal = categoryTotals.reduce((sum, [, amount]) => sum + amount, 0)
+  const activeTotal = sumMoney(categoryTotals.map(([, amount]) => amount))
   const topCategory = categoryTotals[0]?.[0] ?? '—'
-  const insights = getCategoryInsights(rangeTx, categories, periodDate).slice(0, 4)
+  const insights = getCategoryInsights(rangeTx, categories, periodDate, selectedWalletId).slice(0, 4)
 
   const savingsRateTrend = useMemo(() => {
     const now = new Date()
@@ -210,9 +217,9 @@ export function Reports() {
       const mEnd = new Date(now.getFullYear(), now.getMonth() - 11 + i + 1, 1)
       const s = toLocalDateStr(mStart)
       const e = toLocalDateStr(mEnd)
-      const mTx = transactions.filter(t => !t.is_system_generated && t.date >= s && t.date < e)
-      const inc = mTx.filter(t => t.type === 'income').reduce((a, t) => a + t.amount, 0)
-      const exp = mTx.filter(t => t.type !== 'income' && t.type !== 'transfer').reduce((a, t) => a + t.amount, 0)
+      const mTx = scope.filter(t => t.date >= s && t.date < e)
+      const inc = incomeTotal(mTx)
+      const exp = spendingTotal(mTx, selectedWalletId)
       return {
         label: mStart.toLocaleDateString('en-US', { month: 'short', year: '2-digit' }),
         rate: calculateSavingsRate(inc, exp),
@@ -220,25 +227,21 @@ export function Reports() {
         expenses: exp,
       }
     })
-  }, [transactions])
+  }, [scope, selectedWalletId])
 
   const walletActivity = useMemo(() => {
-    if (wallets.length === 0) return []
-    return wallets.map(w => {
-      const wIncome = rangeTx.filter(t => t.type === 'income' && t.wallet_id === w.id).reduce((s, t) => s + t.amount, 0)
-      const wExpenses = rangeTx.filter(t => t.type !== 'income' && t.type !== 'transfer' && t.wallet_id === w.id).reduce((s, t) => s + t.amount, 0)
-      const wTransferIn = rangeTx.filter(t => t.type === 'transfer' && t.transfer_wallet_id === w.id).reduce((s, t) => s + t.amount, 0)
-      const wTransferOut = rangeTx.filter(t => t.type === 'transfer' && t.wallet_id === w.id).reduce((s, t) => s + t.amount, 0)
-      const net = wIncome - wExpenses + wTransferIn - wTransferOut
-      return { wallet: w, income: wIncome, expenses: wExpenses, net }
-    }).filter(wa => wa.income > 0 || wa.expenses > 0)
-  }, [wallets, rangeTx])
+    const deltas = getWalletBalances(wallets.map(w => ({ ...w, balance: 0 })), periodRows)
+    return wallets.filter(w => !selectedWalletId || selectedWalletId === w.id).map(wallet => ({
+      wallet, income: incomeTotal(periodRows, wallet.id), expenses: spendingTotal(periodRows, wallet.id),
+      net: deltas.get(wallet.id) ?? 0,
+    })).filter(wa => wa.income || wa.expenses || wa.net)
+  }, [wallets, periodRows, selectedWalletId])
 
   const trendData = useMemo(() => {
     const toStr = (d: Date) => toLocalDateStr(d)
     const bucket = (txList: typeof rangeTx) => ({
-      expenses: txList.filter(t => t.type !== 'income' && t.type !== 'transfer').reduce((s, t) => s + t.amount, 0),
-      income: txList.filter(t => t.type === 'income').reduce((s, t) => s + t.amount, 0),
+      expenses: spendingTotal(txList, selectedWalletId),
+      income: incomeTotal(txList),
     })
     if (range === 'week') {
       return Array.from({ length: 7 }, (_, i) => {
@@ -257,11 +260,12 @@ export function Reports() {
       }
       return weeks
     }
-    if (range === '3months') {
-      return Array.from({ length: 3 }, (_, i) => {
+    if (range === '3months' || range === 'custom') {
+      const months = (rangeEnd.getFullYear() - rangeStart.getFullYear()) * 12 + rangeEnd.getMonth() - rangeStart.getMonth() + Number(rangeEnd.getDate() > 1)
+      return Array.from({ length: Math.max(0, months) }, (_, i) => {
         const mStart = new Date(rangeStart.getFullYear(), rangeStart.getMonth() + i, 1)
         const mEnd = new Date(rangeStart.getFullYear(), rangeStart.getMonth() + i + 1, 1)
-        return { label: mStart.toLocaleDateString('en-GB', { month: 'short' }), ...bucket(rangeTx.filter(t => t.date >= toStr(mStart) && t.date < toStr(mEnd))) }
+        return { label: mStart.toLocaleDateString('en-GB', { month: 'short', year: range === 'custom' ? 'numeric' : undefined }), ...bucket(rangeTx.filter(t => t.date >= toStr(mStart) && t.date < toStr(mEnd))) }
       })
     }
     if (range === 'all') {
@@ -277,7 +281,7 @@ export function Reports() {
       const mEnd = new Date(rangeStart.getFullYear(), i + 1, 1)
       return { label: mStart.toLocaleDateString('en-GB', { month: 'short' }), ...bucket(rangeTx.filter(t => t.date >= toStr(mStart) && t.date < toStr(mEnd))) }
     })
-  }, [range, rangeStart, rangeEnd, rangeTx])
+  }, [range, rangeStart, rangeEnd, rangeTx, selectedWalletId])
 
   const handleRangeChange = (r: ReportRange) => { setRange(r); setSelectedCategory(null); setClickedBucket(null); setSelectedWalletId('') }
   const handleModeChange = (m: ReportMode) => { setMode(m); setSelectedCategory(null) }
@@ -295,13 +299,13 @@ export function Reports() {
     } else if (range === 'month') {
       bucketStart = new Date(rangeStart); bucketStart.setDate(rangeStart.getDate() + idx * 7)
       bucketEnd = new Date(bucketStart); bucketEnd.setDate(bucketStart.getDate() + 7)
-    } else if (range === '3months') {
+    } else if (range === '3months' || range === 'custom') {
       bucketStart = new Date(rangeStart.getFullYear(), rangeStart.getMonth() + idx, 1)
       bucketEnd = new Date(rangeStart.getFullYear(), rangeStart.getMonth() + idx + 1, 1)
     } else if (range === 'all') {
       const yr = clickedBucket
-      bucketStart = new Date(`${yr}-01-01`)
-      bucketEnd = new Date(`${String(Number(yr) + 1)}-01-01`)
+      bucketStart = new Date(Number(yr), 0, 1)
+      bucketEnd = new Date(Number(yr) + 1, 0, 1)
     } else {
       bucketStart = new Date(rangeStart.getFullYear(), idx, 1)
       bucketEnd = new Date(rangeStart.getFullYear(), idx + 1, 1)
@@ -375,8 +379,8 @@ export function Reports() {
       const category = catIdx >= 0 ? cols[catIdx] ?? '' : ''
       const rawType = typeIdx >= 0 ? cols[typeIdx]?.toLowerCase() : ''
       const type = rawType === 'income' ? 'income' : rawType === 'transfer' ? 'transfer' : 'expense'
-      const amount = parseFloat(cols[amtIdx]?.replace(/[^0-9.]/g, '') ?? '0')
-      if (!date || !description || isNaN(amount) || amount <= 0) { failed++; continue }
+      const amount = parseCurrencyAmount(cols[amtIdx] ?? '', money.baseCurrency)
+      if (!date || !description || amount == null || amount <= 0 || type === 'transfer' || toLocalDateStr(new Date(date + 'T00:00:00')) !== date) { failed++; continue }
 
       const dupKey = `${date}|${description.toLowerCase()}|${Math.round(amount)}`
       if (existingKeys.has(dupKey)) { skipped++; continue }
@@ -387,7 +391,7 @@ export function Reports() {
           user_id: null, description, amount, original_amount: amount,
           original_currency: money.baseCurrency, type,
           category: category || 'Other',
-          wallet_id: wallets[0]?.id ?? null,
+          wallet_id: wallets.find(w => !w.archived && w.currency === money.baseCurrency)?.id ?? null,
           transfer_wallet_id: null, recurring_rule_id: null,
           recurring_due_date: null, date, needs_review: true,
         })
@@ -402,24 +406,8 @@ export function Reports() {
     if (added > 0) { setImportText(''); setImportOpen(false) }
   }
 
-  const csvField = (s: string) => `"${s.replace(/"/g, '""')}"`
-
   const buildCSV = (txList: typeof rangeTx, label: string) => {
-    const headers = ['Date', 'Description', 'Category', 'Type', 'Wallet', `Amount (${money.baseCurrency})`]
-    const rows = [...txList]
-      .sort((a, b) => b.date.localeCompare(a.date))
-      .map(tx => {
-        const wallet = wallets.find(w => w.id === tx.wallet_id)
-        return [
-          tx.date,
-          csvField(tx.description),
-          csvField(tx.category),
-          csvField(tx.type),
-          csvField(wallet?.name ?? ''),
-          money.formatBase(tx.amount).replace(/,/g, ''),
-        ]
-      })
-    const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n')
+    const csv = transactionsCsv(txList, wallets, money.baseCurrency)
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -430,14 +418,13 @@ export function Reports() {
   }
 
   const handleExportCSV = () => {
-    buildCSV(rangeTx, `${range}-${periodLabel.replace(/[^a-z0-9]/gi, '-').toLowerCase()}`)
+    buildCSV(periodRows, `${range}-${periodLabel.replace(/[^a-z0-9]/gi, '-').toLowerCase()}`)
     toast.success('CSV exported')
   }
 
   const handleExportAllCSV = () => {
-    const allNonSystem = transactions.filter(t => !t.is_system_generated)
-    buildCSV(allNonSystem, `all-${todayLocal()}`)
-    toast.success(`Exported ${allNonSystem.length} transactions`)
+    buildCSV(transactions, `all-${todayLocal()}`)
+    toast.success(`Exported ${transactions.length} transactions`)
   }
 
   const handleExportPDF = async () => {
@@ -541,10 +528,10 @@ export function Reports() {
               {showExportMenu && (
                 <div className="absolute right-0 top-full z-30 mt-1 w-56 rounded-2xl border border-border bg-card p-1.5 shadow-xl">
                   <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-sm font-bold text-foreground hover:bg-secondary" onClick={() => { handleExportCSV(); setShowExportMenu(false) }} disabled={rangeTx.length === 0}>
-                    <Download className="h-4 w-4" /> Export CSV (this period)
+                    <Download className="h-4 w-4" /> Export CSV (period postings)
                   </button>
                   <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-sm font-bold text-foreground hover:bg-secondary" onClick={() => { handleExportAllCSV(); setShowExportMenu(false) }} disabled={transactions.length === 0}>
-                    <Download className="h-4 w-4" /> Export CSV (all data)
+                    <Download className="h-4 w-4" /> Export CSV (all postings)
                   </button>
                   <button className="flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-sm font-bold text-foreground hover:bg-secondary" onClick={() => { window.print(); setShowExportMenu(false) }}>
                     <FileText className="h-4 w-4" /> Print to PDF
@@ -603,14 +590,14 @@ export function Reports() {
             <p className="mt-3 text-sm text-muted-foreground">No transactions in this period.</p>
           ) : (
             <div className="mt-3 space-y-1">
-              {[...rangeTx].sort((a, b) => b.amount - a.amount).slice(0, 6).map(tx => (
+              {[...rangeTx].sort((a, b) => scopedAmount(b) - scopedAmount(a)).slice(0, 6).map(tx => (
                 <div key={tx.id} className="flex items-center justify-between gap-3 rounded-lg px-2 py-1.5 hover:bg-secondary">
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-bold text-foreground">{tx.description}</p>
                     <p className="text-xs text-muted-foreground">{tx.category} · {tx.date}</p>
                   </div>
                   <span className={`shrink-0 text-sm font-extrabold tabular-nums ${txAmountColor(tx.amount, tx.type)}`}>
-                    {txAmountSign(tx.amount, tx.type)}{money.formatDisplay(tx.amount)}
+                    {txAmountSign(tx.amount, tx.type)}{money.formatDisplay(scopedAmount(tx))}
                   </span>
                 </div>
               ))}
@@ -620,7 +607,7 @@ export function Reports() {
         <div className="space-y-2">
           {[
             { label: 'Daily average', value: money.formatDisplay(rangeTx.length > 0 ? totalExpenses / Math.max(1, daysInRange) : 0), sub: `${rangeTx.length} transactions` },
-            { label: 'Per transaction', value: money.formatDisplay(rangeTx.length > 0 ? totalExpenses / rangeTx.length : 0), sub: 'average expense size' },
+            { label: 'Per transaction', value: money.formatDisplay(expenseTx.length > 0 ? totalExpenses / expenseTx.length : 0), sub: 'average expense size' },
           ].map(s => (
             <div key={s.label} className="rounded-[1.4rem] border border-border bg-card px-4 py-3.5">
               <p className="text-xs text-muted-foreground">{s.label}</p>
@@ -737,7 +724,7 @@ export function Reports() {
                       <p className="text-xs text-muted-foreground">{tx.category} · {tx.date}</p>
                     </div>
                     <span className={`shrink-0 font-extrabold ${txAmountColor(tx.amount, tx.type)}`}>
-                      {txAmountSign(tx.amount, tx.type)}{money.formatTx(tx)}
+                      {txAmountSign(tx.amount, tx.type)}{money.formatDisplay(scopedAmount(tx))}
                     </span>
                   </div>
                 ))}
@@ -941,11 +928,12 @@ export function Reports() {
         </Card>
       </div>
 
+      {unknown > 0 && <p role="status">{unknown} purchases have no joint wallet and category allocation. Category totals exclude them.</p>}
       {selectedCategory && filteredTx.length > 0 && (
         <Card className="mt-2">
           <CardHeader>
             <CardTitle className="text-xl">{selectedCategory} — {filteredTx.length} transaction{filteredTx.length === 1 ? '' : 's'}</CardTitle>
-            <p className="text-sm text-muted-foreground">Total: {money.formatDisplay(filteredTx.reduce((s, t) => s + t.amount, 0))}</p>
+            <p className="text-sm text-muted-foreground">Total: {money.formatDisplay(sumMoney(filteredTx.map(categoryAmount)))}</p>
           </CardHeader>
           <CardContent className="space-y-2 px-4 pb-3 sm:px-6">
             {filteredTx.map(tx => (
@@ -955,7 +943,7 @@ export function Reports() {
                   <p className="text-xs text-muted-foreground">{tx.date}</p>
                 </div>
                 <p className={`shrink-0 font-extrabold ${txAmountColor(tx.amount, tx.type)}`}>
-                  {txAmountSign(tx.amount, tx.type)}{money.formatTx(tx)}
+                  {txAmountSign(tx.amount, tx.type)}{money.formatDisplay(categoryAmount(tx))}
                 </p>
               </div>
             ))}
@@ -1001,7 +989,7 @@ export function Reports() {
                 <div className="flex items-center justify-between gap-3">
                   <p className="font-extrabold text-foreground">{wallet.name}</p>
                   <span className={`text-sm font-extrabold ${net >= 0 ? 'text-primary' : 'text-[#FF8388]'}`}>
-                    {net >= 0 ? '+' : ''}{money.formatDisplay(net)}
+                    {net >= 0 ? '+' : ''}{money.format(net, wallet.currency)}
                   </span>
                 </div>
                 <div className="mt-1.5 flex gap-2 text-xs text-muted-foreground">
@@ -1072,7 +1060,7 @@ export function Reports() {
             <div className="rounded-2xl border border-border bg-secondary p-4 text-sm text-muted-foreground">
               <p className="font-bold text-foreground">Accepted CSV columns:</p>
               <p className="mt-1">Date, Description, Category, Type (income/expense/transfer), Amount</p>
-              <p className="mt-2 text-xs">You can use FinPath's own exported CSV, or any CSV that has at least Date, Description, and Amount. Imported rows are marked "needs review".</p>
+              <p className="mt-2 text-xs">Import purchases and income in the main currency. Imported rows need review. FinPath exports one row per posting and cannot be reimported as purchases.</p>
             </div>
             <div>
               <input ref={fileInputRef} type="file" accept=".csv,text/csv" className="hidden" onChange={handleFileLoad} />

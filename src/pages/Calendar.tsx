@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { incomeTotal, isInternalChange, spendingAmount, spendingTotal, sumMoney } from '@/lib/activity'
 import { useTransactions, useBudgetCategories, useRecurringRules } from '@/lib/queries'
 import { useMoney } from '@/lib/currency'
 import { useIsDesktop } from '@/hooks/useIsDesktop'
@@ -59,7 +60,8 @@ function TxRow({
   categories: { name: string; color: string }[]
 }) {
   const cat = categories.find(c => c.name === tx.category)
-  const isExpense = tx.type !== 'income'
+  const isTransfer = tx.type === 'transfer'
+  const isExpense = tx.type !== 'income' && !isTransfer
   return (
     <div className="flex items-center gap-3 rounded-xl px-3 py-2.5 hover:bg-secondary/50 transition-colors">
       <div className="h-3 w-3 shrink-0 rounded-full" style={{ backgroundColor: cat?.color ?? '#6b7280' }} />
@@ -69,11 +71,11 @@ function TxRow({
       </div>
       <div className="shrink-0 text-right">
         <p className={`text-sm font-extrabold ${isExpense ? 'text-destructive' : 'text-primary'}`}>
-          {isExpense ? '-' : '+'}{money.formatDisplay(tx.amount)}
+          {isTransfer ? '↔ ' : isExpense ? '-' : '+'}{money.formatDisplay(tx.amount)}
         </p>
       </div>
       <div className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${isExpense ? 'bg-destructive/10' : 'bg-primary/10'}`}>
-        {isExpense
+        {isTransfer ? '↔' : isExpense
           ? <ArrowDown className="h-3 w-3 text-destructive" />
           : <ArrowUp className="h-3 w-3 text-primary" />
         }
@@ -118,10 +120,8 @@ function DesktopDayPanel({
   categories: { name: string; color: string }[]
   bills?: RecurringRule[]
 }) {
-  const expenses = (txs ?? []).filter(t => t.type !== 'income')
-  const income = (txs ?? []).filter(t => t.type === 'income')
-  const totalExpense = expenses.reduce((s, t) => s + t.amount, 0)
-  const totalIncome = income.reduce((s, t) => s + t.amount, 0)
+  const totalExpense = spendingTotal(txs ?? [])
+  const totalIncome = incomeTotal(txs ?? [])
 
   return (
     <div className="rounded-2xl border border-border bg-card p-4">
@@ -184,10 +184,8 @@ function MobileDaySheet({
   categories: { name: string; color: string }[]
   bills?: RecurringRule[]
 }) {
-  const expenses = (txs ?? []).filter(t => t.type !== 'income')
-  const income = (txs ?? []).filter(t => t.type === 'income')
-  const totalExpense = expenses.reduce((s, t) => s + t.amount, 0)
-  const totalIncome = income.reduce((s, t) => s + t.amount, 0)
+  const totalExpense = spendingTotal(txs ?? [])
+  const totalIncome = incomeTotal(txs ?? [])
 
   return (
     <Sheet open={open} onOpenChange={o => { if (!o) onClose() }}>
@@ -264,11 +262,9 @@ function MonthlyCalendar() {
     transactions.filter(t => t.date.startsWith(prefix)).forEach(t => {
       if (!map[t.date]) map[t.date] = { total: 0, income: 0, txs: [] }
       map[t.date].txs.push(t)
-      // System-generated change transfers aren't real spending — excluded from
-      // the heat totals; they only show in the day list when asked.
-      if (t.is_system_generated) return
-      if (t.type !== 'income') map[t.date].total += t.amount
-      else map[t.date].income += t.amount
+      const day = map[t.date]
+      day.total = sumMoney([day.total, spendingAmount(t)])
+      if (t.type === 'income') day.income = sumMoney([day.income, t.amount])
     })
     return map
   }, [transactions, prefix])
@@ -278,8 +274,8 @@ function MonthlyCalendar() {
   const weekStart = getWeekStart()
   const dayNames = weekDayNames(weekStart)
   const startDay = firstDayOfMonth(viewYear, viewMonth, weekStart)
-  const totalSpend = Object.values(dailyData).reduce((s, d) => s + d.total, 0)
-  const totalIncome = Object.values(dailyData).reduce((s, d) => s + d.income, 0)
+  const totalSpend = sumMoney(Object.values(dailyData).map(d => d.total))
+  const totalIncome = sumMoney(Object.values(dailyData).map(d => d.income))
   const activeDays = Object.keys(dailyData).length
 
   // Due dates of active recurring bills within the viewed month
@@ -307,7 +303,7 @@ function MonthlyCalendar() {
   for (let d = 1; d <= days; d++) cells.push(d)
 
   const visibleTxsFor = (date: string) =>
-    (dailyData[date]?.txs ?? []).filter(t => showChangeTxs || !t.is_system_generated)
+    (dailyData[date]?.txs ?? []).filter(t => showChangeTxs || !isInternalChange(t))
   const selectedTxs = selectedDate ? visibleTxsFor(selectedDate) : []
   const panelDate = selectedDate ?? todayLocal()
 
@@ -485,16 +481,15 @@ function YearlyHeatmap() {
     transactions.filter(t => t.date.startsWith(String(viewYear))).forEach(t => {
       if (!map[t.date]) map[t.date] = { total: 0, income: 0, txs: [] }
       map[t.date].txs.push(t)
-      // System-generated change transfers aren't real spending
-      if (t.is_system_generated) return
-      if (t.type !== 'income') map[t.date].total += t.amount
-      else map[t.date].income += t.amount
+      const day = map[t.date]
+      day.total = sumMoney([day.total, spendingAmount(t)])
+      if (t.type === 'income') day.income = sumMoney([day.income, t.amount])
     })
     return map
   }, [transactions, viewYear])
 
   const maxDaily = Math.max(...Object.values(dailyData).map(d => d.total), 1)
-  const totalSpend = Object.values(dailyData).reduce((s, d) => s + d.total, 0)
+  const totalSpend = sumMoney(Object.values(dailyData).map(d => d.total))
   const activeDays = Object.keys(dailyData).length
 
   const startDayOfWeek = firstDayOfMonth(viewYear, 0, getWeekStart())
@@ -538,7 +533,7 @@ function YearlyHeatmap() {
   }, [dailyData])
 
   const selectedTxs = selectedDate
-    ? (dailyData[selectedDate]?.txs ?? []).filter(t => !t.is_system_generated)
+    ? (dailyData[selectedDate]?.txs ?? []).filter(t => !isInternalChange(t))
     : []
 
   return (
@@ -636,7 +631,7 @@ function YearlyHeatmap() {
           <DesktopDayPanel
             dateStr={selectedDate ?? todayLocal()}
             onClose={() => setSelectedDate(null)}
-            txs={selectedDate ? selectedTxs : (dailyData[todayLocal()]?.txs ?? []).filter(t => !t.is_system_generated)}
+            txs={selectedDate ? selectedTxs : (dailyData[todayLocal()]?.txs ?? []).filter(t => !isInternalChange(t))}
             money={money}
             categories={categories}
           />

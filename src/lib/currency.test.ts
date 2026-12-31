@@ -21,6 +21,11 @@ afterEach(() => {
 })
 
 describe('formatCurrency', () => {
+  it('rejects invalid quote data instead of treating it as 1:1', () => {
+    expect(currency.convertCurrency(1000, 'IDR', 'TWD', { idr: 0, twd: 1 })).toBeNull()
+    expect(currency.convertCurrency(1000, 'IDR', 'TWD', { idr: 500, twd: -2 })).toBeNull()
+  })
+
   it('formats IDR with Rp prefix and no decimals', () => {
     expect(currency.formatCurrency(84250000, 'IDR')).toBe('Rp 84,250,000')
   })

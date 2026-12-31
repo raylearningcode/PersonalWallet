@@ -1,3 +1,5 @@
+import { spendingTotal } from './activity'
+import { inCategoryPeriod } from './budget'
 import type { Transaction, BudgetCategory, RecurringRule, Goal } from '@/types/index'
 import { LocalNotifications } from '@capacitor/local-notifications'
 import { safeGet, toLocalDateStr } from './utils'
@@ -61,17 +63,12 @@ export function computeNotifications(
 ): AppNotification[] {
   const notes: AppNotification[] = []
   const now = new Date()
-  const monthStart = toLocalDateStr(new Date(now.getFullYear(), now.getMonth(), 1))
 
   // Budget alerts
   for (const cat of categories) {
     if (!cat.yearly_allocated || cat.yearly_allocated <= 0) continue
-    const spent = transactions
-      .filter(t => t.type !== 'income' && t.type !== 'transfer' && t.category === cat.name && t.date >= monthStart)
-      .reduce((s, t) => s + t.amount, 0)
-    // Yearly budgets are compared against their monthly-equivalent limit
-    // (mirrors financeOs.getCategoryInsights semantics).
-    const limit = cat.budget_period === 'yearly' ? cat.yearly_allocated / 12 : cat.yearly_allocated
+    const spent = spendingTotal(transactions.filter(t => inCategoryPeriod(t.date, cat, now)), undefined, cat.name)
+    const limit = cat.yearly_allocated
     const pct = (spent / limit) * 100
     if (pct >= 100) {
       notes.push({

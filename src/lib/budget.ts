@@ -1,6 +1,7 @@
 export type RiskLevel = 'Low' | 'Medium' | 'High'
 export type BudgetPeriod = 'monthly' | 'yearly'
 export type { BudgetResetFrequency, BudgetRolloverMode } from '@/types'
+import { isSpending, spendingTotal, sumMoney } from './activity'
 import type { BudgetCategory, BudgetResetFrequency, BudgetRolloverMode, Transaction } from '@/types'
 
 export function getOverspendRisk(remaining: number, total: number): RiskLevel {
@@ -72,14 +73,7 @@ export function getMonthlyRollover(
 ): number {
   const prev = new Date(periodDate.getFullYear(), periodDate.getMonth() - 1, 1)
   const prefix = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`
-  const spent = transactions
-    .filter(t =>
-      t.type !== 'income' && t.type !== 'transfer' &&
-      t.date.startsWith(prefix) &&
-      t.category === categoryName &&
-      !t.is_system_generated
-    )
-    .reduce((s, t) => s + t.amount, 0)
+  const spent = spendingTotal(transactions.filter(t => t.date.startsWith(prefix)), undefined, categoryName)
   return Math.max(0, allocated - spent)
 }
 
@@ -137,17 +131,19 @@ function getCategorySpendBetween(
   startDate: string,
   endDate: string,
 ): number {
-  const categoryKey = categoryName.toLowerCase()
-  return transactions.reduce((sum, t) => {
-    if (t.type === 'income' || t.type === 'transfer' || t.is_system_generated) return sum
-    if (t.date < startDate || t.date >= endDate) return sum
-    if (t.split_portions && t.split_portions.length > 0) {
-      return sum + t.split_portions
-        .filter(portion => portion.category.toLowerCase() === categoryKey)
-        .reduce((portionSum, portion) => portionSum + portion.amount, 0)
-    }
-    return t.category.toLowerCase() === categoryKey ? sum + t.amount : sum
-  }, 0)
+  return spendingTotal(transactions.filter(t => t.date >= startDate && t.date < endDate), undefined, categoryName)
+}
+
+/** The viewed month names the start of the reset cycle. Yearly spend is year-to-date. */
+export function inCategoryPeriod(date: string, category: BudgetCategory, viewed: Date) {
+  const year = viewed.getFullYear()
+  const month = viewed.getMonth()
+  const settings = normalizeBudgetSettings(category)
+  if (settings.reset_frequency === 'yearly') {
+    return date >= dateKey(new Date(year, 0, 1)) && date < dateKey(new Date(year, month + 1, 1))
+  }
+  const day = settings.reset_start_day
+  return date >= dateKey(getClampedMonthDate(year, month, day)) && date < dateKey(getClampedMonthDate(year, month + 1, day))
 }
 
 function clampResetStartDay(day: number): number {
@@ -165,7 +161,7 @@ export function getUnmatchedExpenses(
   const prefix = `${y}-${m}`
   const names = new Set(categories.map(c => c.name.toLowerCase()))
   return transactions.filter(t =>
-    t.type !== 'income' && t.type !== 'transfer' &&
+    isSpending(t) &&
     t.date.startsWith(prefix) &&
     !names.has(t.category.toLowerCase()) &&
     // Splits are excluded: their balancing share is computed by getSplitRemainders,
@@ -190,7 +186,7 @@ export function getSplitRemainders(
   const prefix = `${y}-${m}`
   const names = new Set(categories.map(c => c.name.toLowerCase()))
   return transactions.reduce((sum, t) => {
-    if (t.type === 'income' || t.type === 'transfer' || !t.date.startsWith(prefix)) return sum
+    if (!isSpending(t) || !t.date.startsWith(prefix)) return sum
     if (!t.split_portions || t.split_portions.length === 0) return sum
     const matched = t.split_portions
       .filter(p => names.has(p.category.toLowerCase()))
@@ -211,7 +207,7 @@ export function getSplitAttribution(
   const names = new Set(categories.map(c => c.name.toLowerCase()))
   const att: Record<string, number> = {}
   for (const t of transactions) {
-    if (t.type === 'income' || t.type === 'transfer' || !t.date.startsWith(prefix)) continue
+    if (!isSpending(t) || !t.date.startsWith(prefix)) continue
     if (!t.split_portions) continue
     for (const p of t.split_portions) {
       const key = p.category.toLowerCase()
@@ -228,7 +224,6 @@ export function getBalancingSpent(
   categories: BudgetCategory[],
   periodDate: Date,
 ): number {
-  const unmatchedTotal = getUnmatchedExpenses(transactions, categories, periodDate)
-    .reduce((s, t) => s + t.amount, 0)
-  return unmatchedTotal + getSplitRemainders(transactions, categories, periodDate)
+  const unmatchedTotal = spendingTotal(getUnmatchedExpenses(transactions, categories, periodDate))
+  return sumMoney([unmatchedTotal, getSplitRemainders(transactions, categories, periodDate)])
 }

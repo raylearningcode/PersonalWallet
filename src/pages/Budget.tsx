@@ -16,7 +16,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
-import { getOverspendRisk, getCategoryUsedPct, isInBudgetPeriod, getCategoryRollover, getSplitAttribution, getBalancingSpent, getBudgetResetStartLabel } from '@/lib/budget'
+import { getOverspendRisk, getCategoryUsedPct, inCategoryPeriod, getCategoryRollover, getBalancingSpent, getBudgetResetStartLabel } from '@/lib/budget'
 import { MoneyField } from '@/components/mobile/MoneyField'
 import { useMoney } from '@/lib/currency'
 import { formatNumberInput, parseNumberInput } from '@/lib/numberInput'
@@ -24,7 +24,8 @@ import { toast } from 'sonner'
 import type { BudgetPeriod, BudgetResetFrequency, BudgetRolloverMode, RiskLevel } from '@/lib/budget'
 import { Skeleton } from '@/components/ui/skeleton'
 import { getDaysRemainingInMonth } from '@/lib/financeOs'
-import { formatDate, safeGet } from '@/lib/utils'
+import { isSpending, spendingAmount, spendingTotal, sumMoney } from '@/lib/activity'
+import { formatDate, safeGet, toLocalDateStr } from '@/lib/utils'
 import { useIsDesktop } from '@/hooks/useIsDesktop'
 
 const riskVariant: Record<RiskLevel, 'success' | 'warning' | 'danger'> = {
@@ -159,62 +160,33 @@ export function Budget() {
         id: w.id,
         name: w.name,
         limit: w.monthly_limit!,
-        spent: transactions
-          .filter(t => t.type === 'expense' && !t.is_system_generated && t.wallet_id === w.id && t.date.startsWith(prefix))
-          .reduce((s, t) => s + t.amount, 0),
+        spent: spendingTotal(transactions.filter(t => t.date.startsWith(prefix)), w.id),
       }))
   }, [wallets, transactions, periodDate])
 
   const isCurrentMonth = periodDate.getFullYear() === today.getFullYear() && periodDate.getMonth() === today.getMonth()
   const isPastMonth = periodDate < new Date(today.getFullYear(), today.getMonth(), 1)
-  const currentYear = String(periodDate.getFullYear())
   const daysInMonth = new Date(periodDate.getFullYear(), periodDate.getMonth() + 1, 0).getDate()
   const daysLeft = isCurrentMonth ? getDaysRemainingInMonth() : (isPastMonth ? 0 : daysInMonth)
   const monthPct = isCurrentMonth ? Math.round((today.getDate() / daysInMonth) * 100) : (isPastMonth ? 100 : 0)
-  const expenseTransactions = transactions.filter(
-    t => t.type !== 'income' && t.type !== 'transfer' && t.date.startsWith(currentYear)
-  )
-  // Cap yearly-category spend to transactions on/before the end of the viewed month
-  const lastDayOfViewedMonth = useMemo(() =>
-    `${currentYear}-${String(periodDate.getMonth() + 1).padStart(2, '0')}-${daysInMonth}`,
-    [currentYear, periodDate, daysInMonth]
-  )
+  const expenseTransactions = useMemo(() => transactions.filter(isSpending), [transactions])
   const balancingSpent = getBalancingSpent(expenseTransactions, categories, periodDate)
 
-  const categoriesWithSpent = useMemo(() => {
-    const att = getSplitAttribution(expenseTransactions, categories, periodDate)
-    return categories.map(cat => {
-      const direct = expenseTransactions
-        .filter(t => {
-          if (t.category !== cat.name) return false
-          const period = cat.budget_period ?? 'yearly'
-          if (!isInBudgetPeriod(t.date, period, periodDate)) return false
-          if (period === 'yearly' && t.date > lastDayOfViewedMonth) return false
-          return true
-        })
-        .reduce((s, t) => s + t.amount, 0)
-      const isBalancing = cat.name.toLowerCase() === 'balancing'
-      return {
-        ...cat,
-        budget_period: cat.budget_period ?? 'yearly',
-        spent: direct + (att[cat.name.toLowerCase()] ?? 0) + (isBalancing ? balancingSpent : 0),
-      }
-    })
-  }, [categories, expenseTransactions, periodDate, lastDayOfViewedMonth, balancingSpent])
+  const categoriesWithSpent = useMemo(() => categories.map(cat => {
+    const rows = expenseTransactions.filter(t => inCategoryPeriod(t.date, cat, periodDate))
+    const unmatched = cat.name.toLowerCase() === 'balancing' ? balancingSpent : 0
+    return { ...cat, spent: sumMoney([spendingTotal(rows, undefined, cat.name), unmatched]) }
+  }), [categories, expenseTransactions, periodDate, balancingSpent])
 
-  const monthsElapsed = periodDate.getMonth() + 1
   const balancingCat = categoriesWithSpent.find(c => c.name.toLowerCase() === 'balancing')
   // Normalize all categories to a monthly equivalent so monthly and yearly budgets can be summed fairly
   const totalAllocated = useMemo(() => categoriesWithSpent.reduce((s, c) => {
     return s + (c.budget_period === 'yearly' ? c.yearly_allocated / 12 : c.yearly_allocated)
   }, 0), [categoriesWithSpent])
   const totalSpent = useMemo(() => {
-    const catTotal = categoriesWithSpent.reduce((s, c) => {
-      return s + (c.budget_period === 'yearly' ? c.spent / Math.max(1, monthsElapsed) : c.spent)
-    }, 0)
-    // balancingCat's spent already includes balancingSpent; only add it when no Balancing category exists
-    return catTotal + (balancingCat ? 0 : balancingSpent)
-  }, [categoriesWithSpent, monthsElapsed, balancingSpent, balancingCat])
+    const month = toLocalDateStr(periodDate).slice(0, 7)
+    return spendingTotal(expenseTransactions.filter(t => t.date.startsWith(month)))
+  }, [expenseTransactions, periodDate])
   const remaining = totalAllocated - totalSpent
 
   const daysElapsed = isCurrentMonth ? today.getDate() : (isPastMonth ? daysInMonth : 0)
@@ -239,21 +211,20 @@ export function Budget() {
   const spendingSuggestions = useMemo(() => {
     const now = new Date()
     const threeMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 3, 1)
-    const recentExpenses = transactions.filter(t => {
-      if (t.type === 'income' || t.type === 'transfer') return false
-      const d = new Date(t.date)
-      return d >= threeMonthsAgo
-    })
-    const catMap: Record<string, number[]> = {}
+    const start = toLocalDateStr(threeMonthsAgo)
+    const end = toLocalDateStr(new Date(now.getFullYear(), now.getMonth(), 1))
+    const recentExpenses = transactions.filter(t => isSpending(t) && t.date >= start && t.date < end)
+    const catMap: Record<string, number[]> = Object.create(null)
     recentExpenses.forEach(t => {
-      if (!catMap[t.category]) catMap[t.category] = []
-      catMap[t.category].push(t.amount)
+      for (const p of t.split_portions?.length ? t.split_portions : [t]) {
+        (catMap[p.category] ??= []).push(p.amount)
+      }
     })
     const existingNames = new Set(categories.map(c => c.name.toLowerCase()))
     return Object.entries(catMap)
       .map(([name, amounts]) => ({
         name,
-        monthlyAvg: Math.round(amounts.reduce((s, a) => s + a, 0) / 3),
+        monthlyAvg: Math.round(sumMoney(amounts) / 3),
         txCount: amounts.length,
       }))
       .filter(s => !existingNames.has(s.name.toLowerCase()) && s.monthlyAvg > 0)
@@ -655,7 +626,7 @@ export function Budget() {
                             const isBalancing = cat.name.toLowerCase() === 'balancing'
                             const pct = getCategoryUsedPct(cat.spent, cat.yearly_allocated)
                             const barColor = getBarColor(pct, cat.color)
-                            const rollover = getCategoryRollover(transactions, cat, periodDate)
+                            const rollover = getCategoryRollover(transactions, cat, new Date(periodDate.getFullYear(), periodDate.getMonth() + 1, 0))
                             const effectiveBudget = cat.yearly_allocated + rollover
                             const catDailyAllowance = cat.budget_period === 'monthly' && effectiveBudget > cat.spent && daysLeft > 0
                               ? (effectiveBudget - cat.spent) / daysLeft
@@ -676,7 +647,7 @@ export function Budget() {
                                 type="button"
                                 onClick={() => {
                                   if (isDesktop) openSheet(cat)
-                                  else navigate(`/category/${encodeURIComponent(cat.name)}`)
+                                  else navigate(`/category/${encodeURIComponent(cat.name)}?month=${toLocalDateStr(periodDate).slice(0, 7)}`)
                                 }}
                                 className="w-full rounded-xl border border-border/50 bg-secondary/30 p-3 text-left transition-colors hover:border-border hover:bg-secondary/50 active:scale-[0.995] lg:grid lg:grid-cols-[minmax(160px,1.2fr)_130px_130px_150px_140px_32px] lg:items-center lg:gap-2 lg:rounded-lg lg:border-border/60 lg:bg-secondary/20 lg:px-3 lg:py-2"
                                 aria-label={`Open ${cat.name} budget details`}
@@ -1052,7 +1023,7 @@ export function Budget() {
                 {/* Recent transactions in this category */}
                 {(() => {
                   const catTx = expenseTransactions
-                    .filter(t => t.category === cat.name && isInBudgetPeriod(t.date, cat.budget_period, periodDate))
+                    .filter(t => spendingAmount(t, undefined, cat.name) > 0 && inCategoryPeriod(t.date, cat, periodDate))
                     .sort((a, b) => b.date.localeCompare(a.date))
                     .slice(0, 4)
                   if (catTx.length === 0) return null
@@ -1075,7 +1046,7 @@ export function Budget() {
                               <p className="truncate font-bold text-foreground">{tx.description}</p>
                               <p className="text-xs text-muted-foreground">{formatDate(tx.date)}</p>
                             </div>
-                            <span className="shrink-0 tabular-nums font-extrabold text-[#FF8388]">−{fmt(tx.amount)}</span>
+                            <span className="shrink-0 tabular-nums font-extrabold text-[#FF8388]">−{fmt(spendingAmount(tx, undefined, cat.name))}</span>
                           </div>
                         ))}
                       </div>

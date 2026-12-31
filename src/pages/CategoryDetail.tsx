@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { ChevronLeft, ChevronRight, ArrowLeft, MoreVertical } from 'lucide-react'
 import { useBudgetCategories, useTransactions, useWallets } from '@/lib/queries'
 import { useMoney } from '@/lib/currency'
-import { getCategoryUsedPct, isInBudgetPeriod } from '@/lib/budget'
+import { spendingAmount, spendingTotal } from '@/lib/activity'
+import { getCategoryUsedPct, inCategoryPeriod } from '@/lib/budget'
 import { formatDate } from '@/lib/utils'
 import { txAmountColor, txAmountSign } from '@/lib/currency'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -39,7 +40,13 @@ export function CategoryDetail() {
   const money = useMoney()
   const fmt = money.formatDisplay
 
-  const [periodDate, setPeriodDate] = useState(() => { const d = new Date(); d.setDate(1); return d })
+  const [params] = useSearchParams()
+  const [periodDate, setPeriodDate] = useState(() => {
+    const month = params.get('month') ?? ''
+    const d = /^\d{4}-(0[1-9]|1[0-2])$/.test(month) ? new Date(month + '-01T00:00:00') : new Date()
+    d.setDate(1)
+    return d
+  })
   const [editOpen, setEditOpen] = useState(false)
   const [editDraft, setEditDraft] = useState({ yearly_allocated: 0, budget_period: 'monthly' as BudgetPeriod, color: '#6c63ff' })
   const [deleteOpen, setDeleteOpen] = useState(false)
@@ -61,15 +68,12 @@ export function CategoryDetail() {
     if (!category) return []
     return allTransactions
       .filter(t =>
-        t.type !== 'income' &&
-        t.type !== 'transfer' &&
-        t.category === categoryName &&
-        isInBudgetPeriod(t.date, category.budget_period ?? 'monthly', periodDate)
+        spendingAmount(t, undefined, categoryName) > 0 && inCategoryPeriod(t.date, category, periodDate)
       )
       .sort((a, b) => b.date.localeCompare(a.date))
   }, [allTransactions, category, categoryName, periodDate])
 
-  const spent = useMemo(() => categoryTransactions.reduce((s, t) => s + t.amount, 0), [categoryTransactions])
+  const spent = useMemo(() => spendingTotal(categoryTransactions, undefined, categoryName), [categoryTransactions, categoryName])
 
   const groupedByDate = useMemo(() => {
     if (!category) return []
@@ -301,7 +305,7 @@ export function CategoryDetail() {
                         <p className="mt-0.5 text-xs text-muted-foreground">{tx.category}</p>
                       </div>
                       <span className={`shrink-0 text-sm font-extrabold tabular-nums ${txAmountColor(tx.amount, tx.type)}`}>
-                        {txAmountSign(tx.amount, tx.type)}{money.format(tx.original_amount ?? tx.amount, tx.original_currency ?? money.baseCurrency)}
+                        {txAmountSign(tx.amount, tx.type)}{money.formatDisplay(spendingAmount(tx, undefined, categoryName))}
                       </span>
                     </button>
                   ))}

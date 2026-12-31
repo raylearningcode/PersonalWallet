@@ -1,3 +1,4 @@
+import { spendingTotal } from '@/lib/activity'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useEstimationPlans, useUpsertEstimationPlan, useTransactions, useAddGoal } from '@/lib/queries'
 import { StatCard } from '@/components/shared/StatCard'
@@ -112,7 +113,7 @@ export function Estimation() {
     const monthTx = transactions.filter(t => t.date.startsWith(monthStr))
     return {
       income: monthTx.filter(t => t.type === 'income').reduce((s, t) => s + t.amount, 0),
-      expenses: monthTx.filter(t => t.type !== 'income' && t.type !== 'transfer').reduce((s, t) => s + t.amount, 0),
+      expenses: spendingTotal(monthTx),
     }
   }, [transactions, planningDate])
 

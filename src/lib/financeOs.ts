@@ -1,4 +1,5 @@
-import { isInBudgetPeriod } from './budget'
+import { inCategoryPeriod } from './budget'
+import { isSpending, spendingTotal, sumMoney, walletPostings } from './activity'
 import type { BudgetCategory, Transaction, Wallet } from '@/types'
 
 export function getSafeToSpend(remainingBudget: number, spentSoFar: number, daysRemaining: number) {
@@ -12,30 +13,13 @@ export function getDaysRemainingInMonth(date = new Date()) {
 }
 
 export function getWalletBalances(wallets: Wallet[], transactions: Transaction[]) {
+  const index = new Map(wallets.map(w => [w.id, w]))
   const balances = new Map(wallets.map(wallet => [wallet.id, wallet.balance ?? 0]))
-  transactions.forEach(tx => {
-    // Income
-    if (tx.type === 'income' && tx.wallet_id) {
-      balances.set(tx.wallet_id, (balances.get(tx.wallet_id) ?? 0) + tx.amount)
+  for (const tx of transactions) {
+    for (const { wallet, delta } of walletPostings(tx, index)) {
+      if (wallet && delta != null) balances.set(wallet.id, sumMoney([balances.get(wallet.id) ?? 0, delta]))
     }
-    // Expense — with wallet splits support
-    if (tx.type !== 'income' && tx.type !== 'transfer') {
-      if (tx.wallet_splits && tx.wallet_splits.length > 0) {
-        // Multi-wallet: deduct from each wallet according to its split portion
-        tx.wallet_splits.forEach(ws => {
-          balances.set(ws.wallet_id, (balances.get(ws.wallet_id) ?? 0) - ws.amount)
-        })
-      } else if (tx.wallet_id) {
-        // Single wallet: deduct full amount
-        balances.set(tx.wallet_id, (balances.get(tx.wallet_id) ?? 0) - tx.amount)
-      }
-    }
-    // Transfer
-    if (tx.type === 'transfer') {
-      if (tx.wallet_id) balances.set(tx.wallet_id, (balances.get(tx.wallet_id) ?? 0) - tx.amount)
-      if (tx.transfer_wallet_id) balances.set(tx.transfer_wallet_id, (balances.get(tx.transfer_wallet_id) ?? 0) + tx.amount)
-    }
-  })
+  }
   return balances
 }
 
@@ -60,7 +44,7 @@ export function getMerchantSuggestion(description: string, transactions: Transac
 export function getRecurringCandidates(transactions: Transaction[]) {
   const grouped = new Map<string, Transaction[]>()
   transactions
-    .filter(tx => tx.type !== 'income' && tx.type !== 'transfer')
+    .filter(isSpending)
     .forEach(tx => grouped.set(tx.description.toLowerCase(), [...(grouped.get(tx.description.toLowerCase()) ?? []), tx]))
 
   return [...grouped.entries()]
@@ -79,13 +63,11 @@ export function getRecurringCandidates(transactions: Transaction[]) {
     .sort((a, b) => b.count - a.count)
 }
 
-export function getCategoryInsights(transactions: Transaction[], categories: BudgetCategory[], today = new Date()) {
-  const expenses = transactions.filter(tx => tx.type !== 'income' && tx.type !== 'transfer')
+export function getCategoryInsights(transactions: Transaction[], categories: BudgetCategory[], today = new Date(), walletId?: string) {
+  const expenses = transactions.filter(isSpending)
   return categories
     .map(category => {
-      const periodExpenses = expenses
-        .filter(tx => tx.category === category.name && isInBudgetPeriod(tx.date, category.budget_period ?? 'monthly'))
-        .reduce((sum, tx) => sum + tx.amount, 0)
+      const periodExpenses = spendingTotal(expenses.filter(tx => inCategoryPeriod(tx.date, category, today)), walletId, category.name)
       const limit = category.yearly_allocated
       const usedPct = limit > 0 ? Math.round((periodExpenses / limit) * 100) : 0
       const dayOfMonth = today.getDate()

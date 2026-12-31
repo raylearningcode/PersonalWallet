@@ -58,7 +58,7 @@ export function convertCurrency(amount: number, fromCurrency: string, toCurrency
   const fromRate = rates[from] ?? getFallbackRates(toCurrency)[from] ?? 1
   const toRate = rates[to] ?? getFallbackRates(fromCurrency)[to] ?? 1
 
-  if (fromRate === 0) return amount
+  if (![fromRate, toRate].every(rate => Number.isFinite(rate) && rate > 0)) return null
   return amount / fromRate * toRate
 }
 
@@ -67,18 +67,24 @@ type RatesResponse = { rates: Rates; date: string | null }
 export function useExchangeRates(baseCurrency: string) {
   return useQuery<RatesResponse>({
     queryKey: ['exchange_rates', baseCurrency],
+    enabled: false,
     queryFn: async () => {
       const base = baseCurrency.toLowerCase()
       const res = await fetch(
-        `https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/${base}.json`
+        `https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/${base}.json`,
+        { signal: AbortSignal.timeout(8000) },
       )
       if (!res.ok) throw new Error('Exchange rate fetch failed')
       const data = (await res.json()) as Record<string, unknown>
       const date = typeof data.date === 'string' ? data.date : null
-      const rates = { ...getFallbackRates(baseCurrency), ...(data[base] as Record<string, number>) }
+      const rates = data[base] as Rates
+      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+          !KNOWN_CODES.has(base) || !rates || rates[base] !== 1 ||
+          ![...KNOWN_CODES].every(code => Number.isFinite(rates[code]) && rates[code] > 0)) {
+        throw new Error('Invalid reference quote')
+      }
       return { rates, date }
     },
-    placeholderData: { rates: getFallbackRates(baseCurrency), date: null },
     staleTime: 1000 * 60 * 30,
     gcTime: 1000 * 60 * 60,
     refetchOnWindowFocus: true,
@@ -88,13 +94,9 @@ export function useExchangeRates(baseCurrency: string) {
 
 export function useMoney() {
   const { data: settings } = useAppSettings()
-  // Prefer whichever field is non-IDR — IDR was the old system default so a non-IDR
-  // value in either field reflects deliberate user intent. base_currency takes priority.
-  const rawBase = settings?.base_currency ?? 'IDR'
-  const rawView = settings?.currency ?? 'IDR'
-  const baseCurrency = rawBase !== 'IDR' ? rawBase : rawView
+  const baseCurrency = settings?.base_currency ?? settings?.currency ?? 'IDR'
   const displayCurrency = baseCurrency
-  const { data: ratesData } = useExchangeRates(baseCurrency)
+  const { data: ratesData, refetch: refetchRates, isFetching: refreshingRates } = useExchangeRates(baseCurrency)
   const rates = ratesData?.rates ?? getFallbackRates(baseCurrency)
   const ratesDate = ratesData?.date ?? null
 
@@ -120,6 +122,8 @@ export function useMoney() {
     displayCurrency,
     rates,
     ratesDate,
+    refetchRates,
+    refreshingRates,
     toBase,
     fromBase,
     format: (amount: number, currency = displayCurrency) => formatCurrency(amount, currency),
@@ -127,12 +131,7 @@ export function useMoney() {
     // Always show in baseCurrency (main) — no live-rate conversion, no drift
     formatDisplay: (baseAmount: number) => formatCurrency(baseAmount, baseCurrency),
     approxBase: (amount: number, currency = displayCurrency) => formatCurrency(toBase(amount, currency), baseCurrency),
-    // Uses original_amount when original_currency matches main currency — exact, never drifts
-    formatTx: (tx: { amount: number; original_amount?: number | null; original_currency?: string | null }) =>
-      formatCurrency(
-        tx.original_currency === baseCurrency && tx.original_amount != null ? tx.original_amount : tx.amount,
-        baseCurrency
-      ),
+    formatTx: (tx: { amount: number }) => formatCurrency(tx.amount, baseCurrency),
     // Secondary currency reference — converts base amount to displayCurrency for reference display
     // Returns null when base === display (no secondary reference needed)
     formatRef: (baseAmount: number): string | null =>
