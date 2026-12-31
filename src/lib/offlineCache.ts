@@ -91,7 +91,7 @@ export function storeOperation(item: QueuedMutation) {
 }
 
 export function enqueue(mutation: Omit<QueuedMutation, 'id' | 'timestamp'>) {
-  const timestamp = Math.max(Date.now(), (getQueue(mutation.userId).at(-1)?.timestamp ?? 0) + 1)
+  const timestamp = Math.max(Date.now(), (getQueue(mutation.userId).slice(-1)[0]?.timestamp ?? 0) + 1)
   storeOperation({ ...mutation, id: crypto.randomUUID(), timestamp })
 }
 

@@ -1,4 +1,7 @@
 export interface Transaction {
+  adjustment_delta?: number | null
+  count_id?: string | null
+  revision?: number
   rate_idr_per_twd?: string | null
   destination_amount?: number | null
   cash_receipt?: { bills: number; coins: number; billsBack: number; coinsBack: number } | null

@@ -4,12 +4,40 @@ import { todayLocal } from './utils'
 
 const PFX = 'finpath_guest_'
 
+// An interrupted multi-key restore is rolled back before the next guest read.
+const journal = PFX + 'restore'
+function recoverGuest() {
+  const raw = localStorage.getItem(journal)
+  if (!raw) return
+  const entries = Object.entries(JSON.parse(raw) as Record<string, string | null>)
+  for (const [key] of entries) localStorage.removeItem(key)
+  for (const [key, value] of entries) if (value !== null) localStorage.setItem(key, value)
+  localStorage.removeItem(journal)
+}
+
+export function installGuestSnapshot(snapshot: ReturnType<typeof getGuestDataForMigration>, extras: Record<string, string>) {
+  recoverGuest()
+  const next = Object.entries(snapshot).map(([k,v]) => [PFX + k, JSON.stringify(v)] as const)
+  const entries = [...next, ...Object.entries(extras)]
+  const before = Object.fromEntries(entries.map(([key]) => [key, localStorage.getItem(key)]))
+  localStorage.setItem(journal, JSON.stringify(before))
+  try {
+    for (const [key,value] of entries) localStorage.setItem(key, value)
+    localStorage.removeItem(journal)
+  } catch (error) {
+    recoverGuest()
+    throw error
+  }
+}
+
 function load<T>(key: string, fallback: T): T {
+  recoverGuest()
   const raw = localStorage.getItem(PFX + key)
   return raw === null ? fallback : JSON.parse(raw) as T
 }
 
 function save<T>(key: string, value: T): void {
+  recoverGuest()
   localStorage.setItem(PFX + key, JSON.stringify(value))
 }
 
@@ -308,11 +336,15 @@ export function hasGuestData(): boolean {
     localGetRules().length > 0 ||
     localGetPlans().length > 0 ||
     localGetGoals().length > 0 ||
-    localGetInvestment() !== null
+    localGetInvestment() !== null || localGetHoldings().length > 0 || localGetDividends().length > 0
   )
 }
 
 export function clearGuestData(): void {
+  recoverGuest()
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('guest:finpath_') || key === 'finpath_rate_idr:guest') localStorage.removeItem(key)
+  }
   const keys = ['transactions', 'wallets', 'categories', 'rules', 'settings', 'investment', 'plans', 'goals', 'holdings', 'dividends']
   keys.forEach(k => {
     if (typeof window !== 'undefined') localStorage.removeItem(PFX + k)
@@ -321,6 +353,7 @@ export function clearGuestData(): void {
 
 export function getGuestDataForMigration() {
   return {
+    settings: localGetSettings(),
     transactions: localGetTransactions(),
     wallets: localGetWallets(),
     categories: localGetCategories(),
@@ -331,4 +364,29 @@ export function getGuestDataForMigration() {
     holdings: localGetHoldings(),
     dividends: localGetDividends(),
   }
+}
+
+export type GroupEdit = { parent: Transaction; children: Transaction[]; previous?: Transaction[]; remove?: boolean }
+
+export function replaceGroup(rows: Transaction[], edit: GroupEdit, owner: string | null) {
+  const { parent, children, previous = [], remove } = edit
+  const current = rows.filter(t => t.id === parent.id || (t.is_system_generated && t.linked_transaction_id === parent.id))
+  if (current.length !== previous.length || current.some(t => !previous.some(p => p.id === t.id && JSON.stringify(p) === JSON.stringify(t))))
+    throw Error('This purchase changed. Reload all related rows before saving.')
+  const keep = rows.filter(t => !current.includes(t))
+  const ids = new Set(keep.map(t => t.id))
+  if (parent.is_system_generated || children.some(c => !c.is_system_generated || c.linked_transaction_id !== parent.id))
+    throw Error('Invalid purchase links')
+  const next = [parent, ...children].map(t => {
+    if (!t.id || ids.has(t.id) || (t.user_id && t.user_id !== owner)) throw Error('Invalid transaction identity')
+    ids.add(t.id)
+    return { ...t, user_id: owner, created_at: t.created_at ?? nowIso() }
+  })
+  return remove ? keep : keep.concat(next)
+}
+
+export function commitGuestGroup(edit: GroupEdit) {
+  const rows = replaceGroup(localGetTransactions(), edit, null)
+  save('transactions', rows)
+  return rows.find(t => t.id === edit.parent.id) ?? edit.parent
 }

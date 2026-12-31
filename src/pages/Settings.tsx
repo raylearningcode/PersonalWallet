@@ -1,3 +1,4 @@
+import { backupMetadata, guestBackup, restoreGuest } from '@/lib/recovery'
 import { unresolvedPostings } from '@/lib/activity'
 import { useEffect, useMemo, useRef, useState, type ElementType } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
@@ -8,9 +9,9 @@ import {
   useRenameWallet, useUpdateWallet,
   useAuthSession, useSignIn, useSignUp, useSignOut,
   useWallets, useAddWallet, useDeleteWallet,
-  useTransactions, useAddTransaction,
-  useInvestmentConfig, useSaveInvestmentConfig,
-  useEstimationPlans, useUpsertEstimationPlan,
+  useTransactions,
+  useInvestmentConfig,
+  useEstimationPlans,
 } from '@/lib/queries'
 import { PageHeader } from '@/components/shared/PageHeader'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -95,9 +96,6 @@ export function Settings() {
   const { data: estimationPlans = [] } = useEstimationPlans()
   const addWallet = useAddWallet()
   const deleteWallet = useDeleteWallet()
-  const addTransaction = useAddTransaction()
-  const saveInvestmentConfig = useSaveInvestmentConfig()
-  const upsertEstimationPlan = useUpsertEstimationPlan()
 
   const isDesktop = useIsDesktop()
   const [installPrompt, setInstallPrompt] = useState<Event & { prompt?: () => void } | null>(null)
@@ -566,17 +564,15 @@ export function Settings() {
     setConfirmDelete(null)
   }
 
-  const buildBackup = () => ({
-    exported_at: new Date().toISOString(),
-    app: 'FinPath',
-    version: 1,
+  const buildBackup = () => session ? ({
+    ...backupMetadata(session.user.id),
     settings,
     wallets,
     budget_categories: categories,
     investment_config: investmentConfig,
     estimation_plans: estimationPlans,
     transactions,
-  })
+  }) : guestBackup()
 
   const handleExportBackup = () => {
     const text = JSON.stringify(buildBackup(), null, 2)
@@ -607,7 +603,7 @@ export function Settings() {
           wallets: (parsed.wallets ?? []).length,
           categories: (parsed.budget_categories ?? []).length,
           transactions: (parsed.transactions ?? []).length,
-          rules: (parsed.budget_rules ?? []).length,
+          rules: (parsed.recurring_rules ?? []).length,
           parsed,
         })
       } catch {
@@ -619,48 +615,16 @@ export function Settings() {
     if (backupFileRef.current) backupFileRef.current.value = ''
   }
 
-  const stripSystemFields = <T extends Record<string, unknown>>(row: T) => {
-    const { id, user_id, created_at, ...payload } = row
-    return payload
-  }
-
   const handleImportBackup = async () => {
-    if (!backupText.trim() && !backupPreview) return
-    const data = backupPreview ? (backupPreview.parsed as Record<string, unknown>[]) : JSON.parse(backupText)
-
-    // Duplicate protection — importing the same backup twice must not double data.
-    const existingWalletNames = new Set(wallets.map(w => w.name.toLowerCase()))
-    const existingCategoryNames = new Set(categories.map(c => c.name.toLowerCase()))
-    const existingTxKeys = new Set(
-      transactions.map(t => `${String(t.description ?? '').toLowerCase()}|${t.amount}|${t.date}|${t.type}`)
-    )
-
-    let addedWallets = 0, addedCategories = 0, addedTx = 0, skipped = 0
-    const skip = () => { skipped++ }
-    for (const wallet of (data.wallets as Record<string, unknown>[] ?? [])) {
-      if (existingWalletNames.has(String(wallet.name ?? '').toLowerCase())) { skip(); continue }
-      await addWallet.mutateAsync(stripSystemFields(wallet) as Parameters<typeof addWallet.mutateAsync>[0])
-      addedWallets++
-    }
-    for (const category of (data.budget_categories as Record<string, unknown>[] ?? [])) {
-      if (existingCategoryNames.has(String(category.name ?? '').toLowerCase())) { skip(); continue }
-      await addCategory.mutateAsync(stripSystemFields(category) as Parameters<typeof addCategory.mutateAsync>[0])
-      addedCategories++
-    }
-    if (data.investment_config) await saveInvestmentConfig.mutateAsync(stripSystemFields(data.investment_config as Record<string, unknown>))
-    for (const plan of (data.estimation_plans as Record<string, unknown>[] ?? [])) await upsertEstimationPlan.mutateAsync(stripSystemFields(plan) as Parameters<typeof upsertEstimationPlan.mutateAsync>[0])
-    for (const tx of (data.transactions as Record<string, unknown>[] ?? [])) {
-      const key = `${String(tx.description ?? '').toLowerCase()}|${tx.amount}|${tx.date}|${tx.type}`
-      if (existingTxKeys.has(key)) { skip(); continue }
-      await addTransaction.mutateAsync(stripSystemFields(tx) as Parameters<typeof addTransaction.mutateAsync>[0])
-      addedTx++
-    }
-    setBackupPreview(null)
-    setBackupText('')
-    if (skipped > 0) {
-      toast.success(`Backup imported — ${addedWallets} wallets, ${addedCategories} categories, ${addedTx} transactions · ${skipped} skipped as duplicates`)
-    } else {
-      toast.success('Backup imported successfully')
+    if (session) return toast.error('Account restore needs a verified cloud migration. Your data has not changed.')
+    try {
+      restoreGuest(backupPreview?.parsed)
+      setBackupPreview(null)
+      setBackupText('')
+      await queryClient.invalidateQueries()
+      toast.success('Guest backup restored')
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Review your backup before importing')
     }
   }
 
@@ -1526,7 +1490,7 @@ export function Settings() {
                     { label: 'Wallets', count: backupPreview.wallets },
                     { label: 'Categories', count: backupPreview.categories },
                     { label: 'Transactions', count: backupPreview.transactions },
-                    { label: 'Budget rules', count: backupPreview.rules },
+                    { label: 'Recurring rules', count: backupPreview.rules },
                   ].map(({ label, count }) => (
                     <div key={label} className="rounded-xl bg-secondary px-3 py-2 text-center">
                       <p className="text-lg font-extrabold text-foreground">{count}</p>
@@ -1567,7 +1531,7 @@ export function Settings() {
                         wallets: (parsed.wallets ?? []).length,
                         categories: (parsed.budget_categories ?? []).length,
                         transactions: (parsed.transactions ?? []).length,
-                        rules: (parsed.budget_rules ?? []).length,
+                        rules: (parsed.recurring_rules ?? []).length,
                         parsed,
                       })
                     } catch {

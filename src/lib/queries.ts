@@ -19,7 +19,7 @@ import type {
 import { getDueRecurringOccurrences, getNextRecurringState } from './recurring'
 import { todayLocal } from './utils'
 import {
-  localGetTransactions, localAddTransaction, localUpdateTransaction, localDeleteTransaction, localMarkReviewed,
+  commitGuestGroup, type GroupEdit, localGetTransactions, localAddTransaction, localUpdateTransaction, localDeleteTransaction, localMarkReviewed,
   localGetWallets, localAddWallet, localDeleteWallet, localUpdateWallet,
   localGetCategories, localAddCategory, localUpdateCategory, localDeleteCategory,
   localGetRules, localAddRule, localUpdateRule, localDeleteRule, localRunDueRules,
@@ -153,6 +153,18 @@ export function useTransactions(filter = 'all') {
       return rows.sort((a,b) => b.date.localeCompare(a.date)
         || (b.created_at ?? '').localeCompare(a.created_at ?? '') || b.id.localeCompare(a.id))
     },
+  })
+}
+
+export function useSaveGroup() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async (edit: GroupEdit) => {
+      const owner = await getCurrentUserId()
+      if (!owner) return commitGuestGroup(edit)
+      throw Error('Cloud group writes are disabled pending migration')
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['transactions'] }),
   })
 }
 

@@ -15,7 +15,7 @@ async function send(item: QueuedMutation) {
     : op === 'upsert' ? query.upsert(payload, upsertConflict ? { onConflict: upsertConflict } : undefined)
     : (op === 'update' ? query.update(payload) : query.delete()).eq('id', matchId!).eq('user_id', userId)
   const { error, data, status } = await result.select('id')
-  if (error) throw { ...error, status: status || error.status }
+  if (error) throw { ...error, status: status || ('status' in error ? error.status : undefined) }
   const expected = matchId ?? item.data?.id
   if (data?.length !== 1 || (expected && expected !== data[0].id)) throw { status: 409 }
 }
