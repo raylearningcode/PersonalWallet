@@ -3,7 +3,7 @@ import tsParser from '@typescript-eslint/parser'
 import reactHooks from 'eslint-plugin-react-hooks'
 
 export default [
-  { ignores: ['dist/**', 'node_modules/**', 'android/**', '*.config.js'] },
+  { ignores: ['dist/**', '.superpowers/**', '.worktrees/**', 'node_modules/**', 'android/**', '*.config.js'] },
   {
     files: ['src/**/*.{ts,tsx}'],
     languageOptions: { parser: tsParser, parserOptions: { ecmaVersion: 2022, sourceType: 'module', ecmaFeatures: { jsx: true } } },

@@ -59,7 +59,7 @@ export function projectActivity(index: ReturnType<typeof buildActivityIndex>, f:
   const q = f.q.trim().toLowerCase()
   const numeric = q.replace(/^(rp|nt\$)\s*/, '').replace(/[.,](?=\d{3}(?:[.,]|$))/g, '')
   const exact = /^\d+(\.\d+)?$/.test(numeric)
-  const rows: { tx: Transaction; children: Transaction[]; method: string; spent: number; exact: boolean; review: boolean }[] = []
+  const rows: { tx: Transaction; children: Transaction[]; method: string; movement?: Transaction; spent: number; exact: boolean; review: boolean }[] = []
   const spend: number[] = [], income: number[] = [], native: number[] = []
   const currencies = new Set<string>()
   let incomplete = false
@@ -68,8 +68,13 @@ export function projectActivity(index: ReturnType<typeof buildActivityIndex>, f:
     if ((f.from && tx.date < f.from) || (f.to && tx.date > f.to)) continue
     const matchedQuery = !q || event.search.includes(q) || (exact && event.amounts.some(a => a.includes(numeric)))
     let show = false, spent = 0
+    let movement: Transaction | undefined
     for (const { t, ids } of entries) {
-      if (t.is_system_generated && t.type === 'transfer' && !t.count_id) continue
+      if (t.is_system_generated && t.type === 'transfer' && !t.count_id) {
+        if (f.wallet && t.transfer_wallet_id === f.wallet && matchedQuery && !f.category &&
+          (!f.review || review) && (f.filter === 'all' || f.filter === 'transfer')) movement = t
+        continue
+      }
       const scoped = f.wallet || f.group
       const matching = scoped ? ids.filter(id => f.wallet ? id === f.wallet : index.walletMap.get(id)?.group_name === f.group) : ids
       if (scoped && !matching.length) continue
@@ -95,7 +100,7 @@ export function projectActivity(index: ReturnType<typeof buildActivityIndex>, f:
       show = true
       spent += f.category ? allocation(f.category) ?? 0 : value
     }
-    if (show) rows.push({ tx, children, method, spent, exact: exact && event.amounts.includes(numeric), review })
+    if (show || movement) rows.push({ tx, children, method, movement: show ? undefined : movement, spent, exact: exact && event.amounts.includes(numeric), review })
   }
   if (exact) rows.sort((a,b) => Number(b.exact) - Number(a.exact))
   const days = new Map<string, number[]>()

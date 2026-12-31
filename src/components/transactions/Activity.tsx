@@ -191,7 +191,7 @@ function ActivityFeed({ home, owner }: { home: boolean; owner: string }) {
         const { tx, children, method } = row
         const Icon = iconFor(tx)
         const transfer = tx.type === 'transfer' && tx.adjustment_delta == null
-        const gain = tx.type === 'income' || (tx.adjustment_delta ?? 0) > 0
+        const gain = !!row.movement || tx.type === 'income' || (tx.adjustment_delta ?? 0) > 0
         const sign = transfer ? '' : gain ? '+' : '−'
         const fee = children.find(t => t.category === 'Transfer Fee')
         const checked = selected?.includes(tx.id)
@@ -208,10 +208,10 @@ function ActivityFeed({ home, owner }: { home: boolean; owner: string }) {
               <span className="activity-icon">{selected ? (checked ? '✓' : '○') : <Icon size={20}/>}</span>
               <span className="min-w-0 flex-1">
                 <span className="block font-semibold">{tx.description || tx.category}</span>
-                <span className="block text-[14px] text-muted-foreground">{tx.adjustment_delta != null ? 'Adjustment · Excluded from spending' : tx.category}{method && ' · ' + method}{row.review && ' · Needs review'}</span>
+                <span className="block text-[14px] text-muted-foreground">{row.movement ? 'Change received · ' + (index.walletMap.get(filters.wallet)?.name ?? 'Cash') : (tx.adjustment_delta != null ? 'Adjustment · Excluded from spending' : tx.category) + (method ? ' · ' + method : '')}{row.review && ' · Needs review'}</span>
               </span>
               <span className="max-w-[48%] text-right text-[17px] font-semibold leading-tight" style={{ color: gain ? 'var(--income)' : undefined }}>
-                {!hidden && sign}{format(tx.adjustment_delta != null ? Math.abs(tx.adjustment_delta) : tx.original_amount ?? tx.amount, tx.original_currency)}
+                {!hidden && sign}{row.movement ? format(row.movement.original_amount,row.movement.original_currency) : format(tx.adjustment_delta != null ? Math.abs(tx.adjustment_delta) : tx.original_amount ?? tx.amount, tx.original_currency)}
                 {transfer && (tx.destination_amount != null ? <small>→ {format(tx.destination_amount, index.walletMap.get(tx.transfer_wallet_id ?? '')?.currency)}</small> : ' moved')}
                 {fee && <small>Fee {format(fee.original_amount, fee.original_currency)}</small>}
                 {!hidden && tx.original_currency !== money.baseCurrency && !transfer && <small>{format(tx.amount)}</small>}

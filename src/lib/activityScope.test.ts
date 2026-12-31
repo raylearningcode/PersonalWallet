@@ -23,16 +23,16 @@ describe('activity scopes', () => {
 
   it('includes inclusive trip dates, separates matched totals and keeps original money', () => {
     const rows = [
-      tx('1', 340, {date: '2028-01-01'}), tx('2', 4000, { category: 'Rent' }),
+      tx('1', 140, {date: '2028-01-01'}), tx('2', 4200, { category: 'Rent' }),
       tx('3', 500, { wallet_id: 'b', date: '2028-01-18', original_currency: 'IDR', original_amount: 250000 }),
       tx('4', 260, { wallet_id: 'b', date: '2028-02-15', original_currency: 'IDR', original_amount: 130000 }),
     ]
     const trip = { from: '2028-01-18', to: '2028-02-15' }
     expect(view(rows).spent).toBe(4840)
     expect(view(rows, {group: 'Indonesia'})).toMatchObject({spent: 500, nativeSpent: 250000})
-    expect(view(rows, trip).spent).toBe(4760)
+    expect(view(rows, trip).spent).toBe(4960)
     expect(view(rows, { ...trip, group: 'Indonesia' })).toMatchObject({spent: 760, nativeSpent: 380000})
-    expect(view(rows, { ...trip, category: 'Food' })).toMatchObject({spent: 4760, matched: 760})
+    expect(view(rows, { ...trip, category: 'Food' })).toMatchObject({spent: 4960, matched: 760})
   })
 
   it('keeps change and fees attached through type filters', () => {
@@ -46,6 +46,16 @@ describe('activity scopes', () => {
     expect(result.rows.every(row => row.children.length === 1)).toBe(true)
     expect(result.matched).toBe(100)
     expect(view(rows,{filter:'transfer'}).matched).toBe(0)
+  })
+
+  it('shows incoming change as movement with zero spend in the receiving wallet', () => {
+    const rows = [tx('1',85), tx('2',15,{wallet_id:'a',transfer_wallet_id:'b',
+      linked_transaction_id:'1',type:'transfer',category:'Transfer',is_system_generated:true})]
+    const result = view(rows,{wallet:'b'})
+    expect(result.rows).toHaveLength(1)
+    expect(result.rows[0].movement?.id).toBe('2')
+    expect(result.spent).toBe(0)
+    expect(view(rows,{wallet:'b',filter:'expense'}).rows).toHaveLength(0)
   })
 
   it('ranks exact amounts first without deduplicating equal transactions or dropping the last page', () => {
