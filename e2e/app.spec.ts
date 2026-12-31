@@ -3,7 +3,8 @@ import { test, expect } from '@playwright/test'
 // Guest-mode smoke flow: the whole loop works against local storage only,
 // so the suite runs without Supabase or a Gemini key.
 
-test('onboarding seeds a wallet, quick-add records an expense, history shows it', async ({ page }) => {
+test('onboarding seeds a wallet, quick-add records an expense, history shows it', async ({ page, isMobile, context }) => {
+  await context.route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort())
   await page.goto('/')
 
   // Onboarding: welcome → auto-setup → skip first transaction → finish
@@ -17,17 +18,31 @@ test('onboarding seeds a wallet, quick-add records an expense, history shows it'
   await page.getByRole('button', { name: /^skip$/i }).click()
 
   // Dashboard renders after onboarding
-  await expect(page.getByRole('heading', { name: /Good (morning|afternoon|evening)/ })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'All wallets' })).toBeVisible()
 
   // Quick add (desktop shortcut) → expense with a note
-  await page.keyboard.press('n')
-  await expect(page.getByRole('button', { name: 'Add expense' })).toBeVisible()
-  await page.getByLabel('Amount').fill('25000')
+  if (isMobile) await page.getByRole('button', { name: /Add transaction/ }).tap()
+  else await page.keyboard.press('n')
+  const save = page.getByRole('button', { name: isMobile ? 'Save transaction' : 'Add expense' })
+  await expect(save).toBeVisible()
+  const amount = page.getByLabel('Amount', { exact: true })
+  if (isMobile) {
+    await amount.tap()
+    for (const digit of '250') await page.getByRole('button', { name: digit, exact: true }).tap()
+    await page.getByRole('button', { name: 'Confirm amount' }).tap()
+  } else await amount.fill('250')
+  await page.getByRole('button', { name: 'Choose wallet' }).click()
+  await page.getByRole('button', { name: 'Cash', exact: true }).click()
+  await page.getByRole('button', { name: 'Choose category' }).click()
+  await page.getByRole('button', { name: /Food$/ }).click()
+  await page.getByRole('button', { name: 'Details', exact: true }).click()
   await page.getByLabel('Description').fill('E2E coffee')
-  await page.getByRole('button', { name: 'Add expense' }).click()
-  await expect(page.getByText('Transaction added')).toBeVisible()
-
-  // History shows the new expense
+  await save.click()
+  await expect(save).toBeHidden()
   await page.goto('/transactions')
+  await expect(page.getByText('E2E coffee')).toBeVisible()
+  await page.evaluate(async () => { await navigator.serviceWorker.ready })
+  await context.setOffline(true)
+  await page.reload()
   await expect(page.getByText('E2E coffee')).toBeVisible()
 })
