@@ -1,3 +1,5 @@
+import { travelReads } from '@/lib/deviceLedger'
+import { useActivityTheme } from '@/hooks/useActivityTheme'
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { useKeyboardVisible } from '@/hooks/useKeyboardVisible'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
@@ -54,6 +56,7 @@ export function AppLayout() {
   const { pathname } = useLocation()
   const isDesktop = useIsDesktop()
   const { data: session } = useAuthSession()
+  useActivityTheme(session?.user.id ?? 'guest')
   const [moreOpen, setMoreOpen] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
@@ -111,8 +114,20 @@ export function AppLayout() {
 
   useEffect(() => {
     if (!session) return
-    processSyncQueue().catch(() => { /* queue keeps items; next sync retries */ })
-  }, [session])
+    const sync = () => {
+      if (!navigator.onLine) return
+      processSyncQueue().then(count => {
+        if (count || travelReads) qc.invalidateQueries({ queryKey: ['transactions'] })
+      }).catch(() => { /* persisted operations will retry */ })
+    }
+    sync()
+    window.addEventListener('focus', sync)
+    window.addEventListener('finpath-group-saved', sync)
+    return () => {
+      window.removeEventListener('focus', sync)
+      window.removeEventListener('finpath-group-saved', sync)
+    }
+  }, [session, qc])
 
   // Live cross-device sync: a change on another device refreshes this one.
   useEffect(() => {
@@ -122,9 +137,27 @@ export function AppLayout() {
 
   useEffect(() => {
     if (!('serviceWorker' in navigator)) return
-    const handler = () => toast.info('FinPath updated — using the latest version')
-    navigator.serviceWorker.addEventListener('controllerchange', handler)
-    return () => navigator.serviceWorker.removeEventListener('controllerchange', handler)
+    let active = true
+    const notifyUpdate = (worker: ServiceWorker) => {
+      if (!active || !navigator.serviceWorker.controller) return
+      toast.info('Update ready. Save your draft before restarting.', {
+        duration: Infinity,
+        action: { label: 'Restart', onClick: () => {
+          navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once:true })
+          worker.postMessage({ type:'SKIP_WAITING' })
+        } },
+      })
+    }
+    navigator.serviceWorker.ready.then(registration => {
+      if (registration.waiting) notifyUpdate(registration.waiting)
+      registration.addEventListener('updatefound', () => {
+        const worker = registration.installing
+        worker?.addEventListener('statechange', () => {
+          if (worker.state === 'installed') notifyUpdate(worker)
+        })
+      })
+    })
+    return () => { active = false }
   }, [])
   useEffect(() => {
     if (isDesktop || localStorage.getItem(QUICK_ACTION_HINT_KEY) === '1') return
@@ -174,10 +207,11 @@ export function AppLayout() {
     const handleOffline = () => setOffline(true)
     const handleOnline = async () => {
       setOffline(false)
-      if (!session || getQueue(session.user.id).length === 0) return
+      if (!session || (!travelReads && getQueue(session.user.id).length === 0)) return
       setSyncing(true)
       try {
         const count = await processSyncQueue()
+        if (travelReads) qc.invalidateQueries({ queryKey: ['transactions'] })
         if (count > 0) {
           qc.invalidateQueries()
           toast.success(`Synced ${count} pending change${count !== 1 ? 's' : ''}`)
@@ -205,6 +239,8 @@ export function AppLayout() {
     if (quickActionsOpen) { setQuickActionsOpen(false); return true }
     if (moreOpen) { setMoreOpen(false); return true }
     if (profileOpen) { setProfileOpen(false); return true }
+    const close = document.querySelector<HTMLButtonElement>('[role=dialog] button[aria-label=Close]')
+    if (close) { close.click(); return true }
     return false
   }, [quickAddOpen, quickAddKeypadOpen, quickActionsOpen, moreOpen, profileOpen])
 

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import { Transactions } from './Transactions'
+import type { Transaction } from '@/types'
 
 const d = new Date()
 const thisMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
@@ -21,8 +22,8 @@ const deleteRecurringRule = vi.fn()
 const runDueRecurringRules = vi.fn()
 
 const mockWallets = [
-  { id: 'cash', name: 'Cash', type: 'cash' as const, balance: 0, currency: 'IDR' },
-  { id: 'card', name: 'Debit card', type: 'card' as const, balance: 0, currency: 'IDR' },
+  { id: 'cash', name: 'Cash', type: 'cash' as const, balance: 999999, currency: 'TWD' },
+  { id: 'card', name: 'Debit card', type: 'card' as const, balance: 999999, currency: 'TWD' },
 ]
 const mockTransactions = [{
   id: 'tx-1',
@@ -62,10 +63,12 @@ const mockTransactions = [{
   needs_review: false,
 }]
 
-let txData: typeof mockTransactions = mockTransactions
+let txData: Transaction[] = mockTransactions
 
 vi.mock('@/lib/queries', () => ({
   useTransactions: () => ({ data: txData }),
+  useAuthSession: () => ({ data: {user:{id:'tester'}} }),
+  useSaveGroup: () => ({ mutateAsync: vi.fn() }),
   useDeleteTransaction: () => ({ mutate: deleteTransaction, mutateAsync: deleteTransaction }),
   useGoals: () => ({ data: [] }),
 
@@ -111,6 +114,9 @@ vi.mock('@/lib/currency', () => ({
 describe('Transactions', () => {
   beforeEach(() => {
     txData = mockTransactions
+    sessionStorage.clear()
+    localStorage.clear()
+    addTransaction.mockResolvedValue({id:'new'})
     addTransaction.mockClear()
     updateTransaction.mockClear()
     deleteTransaction.mockClear()
@@ -124,6 +130,7 @@ describe('Transactions', () => {
     renderTx()
 
     fireEvent.click(screen.getByRole('button', { name: 'New transaction' }))
+    fireEvent.click(screen.getByRole('button', {name:/Details/}))
     fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Lunch' } })
     fireEvent.change(screen.getByLabelText('Amount'), { target: { value: '120000' } })
     fireEvent.change(screen.getByLabelText('Date'), { target: { value: '2026-05-10' } })
@@ -175,6 +182,7 @@ describe('Transactions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'New transaction' }))
     fireEvent.click(screen.getByRole('button', { name: 'Transfer' }))
     expect(screen.queryByText('Merchant name')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name:/Details/}))
     fireEvent.change(screen.getByLabelText('Transfer note'), { target: { value: 'Move to card' } })
     fireEvent.change(screen.getByLabelText('Amount'), { target: { value: '300' } })
     fireEvent.click(screen.getByRole('button', { name: 'Choose from wallet' }))
@@ -216,9 +224,9 @@ describe('Transactions', () => {
 
     expect(screen.getByRole('heading', { name: formatGroupHeading(2) })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: formatGroupHeading(1) })).toBeInTheDocument()
-    expect(screen.getAllByText('Item name').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('Note').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('Price').length).toBeGreaterThan(0)
+    expect(screen.getByText('Food · Cash')).toBeInTheDocument()
+    expect(screen.getByText('−TWD 100')).toBeInTheDocument()
+    expect(screen.getByText('IDR 55,000')).toBeInTheDocument()
   })
 
   it('uses income categories when adding income and keeps review out of filters', () => {
@@ -237,9 +245,11 @@ describe('Transactions', () => {
   it('filters history when an expense category is selected', () => {
     renderTx()
 
+    fireEvent.click(screen.getByRole('button', {name:/Filters/}))
     fireEvent.change(screen.getByLabelText('Category'), { target: { value: 'Food' } })
 
-    expect(screen.getByRole('heading', { name: 'Food' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name:'Show results'}))
+    expect(screen.getByText('Matched spending IDR 55,000')).toBeInTheDocument()
     expect(screen.getByText('Old lunch')).toBeInTheDocument()
     expect(screen.queryByText('Bus')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Show all transactions/i })).toBeInTheDocument()
@@ -248,12 +258,10 @@ describe('Transactions', () => {
   it('shows a Net flow stat alongside Money in and Money out', () => {
     renderTx()
 
-    expect(screen.getByText('Money in')).toBeInTheDocument()
-    expect(screen.getByText('Money out')).toBeInTheDocument()
-    expect(screen.getByText('Net flow')).toBeInTheDocument()
-    expect(screen.getByText('+NT$3,880')).toBeInTheDocument()
-    expect(screen.getByText('1 income entries')).toBeInTheDocument()
-    expect(screen.getByText('2 expenses')).toBeInTheDocument()
+    expect(screen.getByText('Money in IDR 2,200,000')).toBeInTheDocument()
+    expect(screen.getByText('Money out IDR 66,000')).toBeInTheDocument()
+    expect(screen.getByText('Net flow IDR 2,134,000')).toBeInTheDocument()
+    expect(screen.getByText('Matched spending IDR 66,000')).toBeInTheDocument()
     expect(screen.getByText('3 transactions')).toBeInTheDocument()
   })
 
@@ -270,9 +278,10 @@ describe('Transactions', () => {
   it('offers every category in the filter rail select', () => {
     renderTx()
 
+    fireEvent.click(screen.getByRole('button', {name:/Filters/}))
     const select = screen.getByLabelText('Category')
     expect(select).toHaveValue('')
-    expect(within(select as HTMLElement).getByRole('option', { name: /^Food ·/ })).toBeInTheDocument()
+    expect(within(select as HTMLElement).getByRole('option', { name: /^Food$/ })).toBeInTheDocument()
     expect(within(select as HTMLElement).getByRole('option', { name: 'All categories' })).toBeInTheDocument()
   })
 
@@ -290,7 +299,7 @@ describe('Transactions', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'New transaction' }))
 
-    const dialog = screen.getByRole('dialog', { name: /new transaction/i })
+    const dialog = screen.getByRole('dialog', { name: /add expense/i })
     expect(dialog).toHaveClass('lg:inset-auto')
     expect(dialog).toHaveClass('lg:top-1/2')
     expect(dialog).toHaveClass('lg:left-1/2')
@@ -317,5 +326,27 @@ describe('Transactions', () => {
     expect(cashOption).toHaveClass('rounded-2xl')
     expect(cashOption).toHaveClass('bg-secondary/70')
     expect(cashOption).toHaveClass('p-4')
+  })
+
+  it('keeps a cross-month search through type changes, detail and repeat without posting', () => {
+    txData = [{...mockTransactions[0], date:'2001-01-05'}]
+    renderTx()
+    expect(screen.queryByText('Old lunch')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Search activity'), {target:{value:'lunch'}})
+    fireEvent.click(screen.getByText('Expenses'))
+    expect(screen.getByLabelText('Search activity')).toHaveValue('lunch')
+    fireEvent.click(screen.getByText('Old lunch'))
+    fireEvent.click(screen.getByText('Repeat'))
+    expect(screen.getByLabelText('Amount')).toHaveValue('100')
+    expect(addTransaction).not.toHaveBeenCalled()
+  })
+
+  it('prevents a signed-in filtered delete from dropping a hidden linked posting', () => {
+    txData = [mockTransactions[0], {...mockTransactions[1], type:'transfer', is_system_generated:true, linked_transaction_id:'tx-1'}]
+    renderTx()
+    fireEvent.click(screen.getByText('Expenses'))
+    fireEvent.click(screen.getByText('Old lunch'))
+    expect(screen.getByRole('button', {name:'Delete'})).toBeDisabled()
+    expect(deleteTransaction).not.toHaveBeenCalled()
   })
 })

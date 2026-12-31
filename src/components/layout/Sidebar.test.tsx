@@ -22,7 +22,7 @@ describe('Sidebar', () => {
 
     expect(screen.getByRole('heading', { name: 'FinPath' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /budget/i })).toHaveAttribute('aria-current', 'page')
-    expect(screen.getByText('2026 goal')).toBeInTheDocument()
+    expect(screen.getByText(`${new Date().getFullYear()} goal`)).toBeInTheDocument()
     expect(screen.getByText('No goal set')).toBeInTheDocument()
     expect(screen.getByText('0% completed')).toBeInTheDocument()
   })

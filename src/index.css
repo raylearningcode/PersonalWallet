@@ -8,15 +8,43 @@
     font-size: 15px;
   }
   :root {
-    --background: 224 42% 3.5%;
-    --foreground: 220 40% 97%;
+    color-scheme: light;
+    --background: 0 0% 100%;
+    --foreground: 216 45% 14%;
+    --card: 0 0% 100%;
+    --card-foreground: var(--foreground);
+    --border: 213 27% 91%;
+    --primary: 160 87% 24%;
+    --primary-foreground: 0 0% 100%;
+    --muted: 210 30% 93%;
+    --muted-foreground: 213 19% 40%;
+    --destructive: 0 71% 42%;
+    --destructive-foreground: 0 0% 100%;
+    --accent: 211 75% 39%;
+    --accent-foreground: 0 0% 100%;
+    --secondary: 207 31% 96%;
+    --secondary-foreground: var(--foreground);
+    --ring: 211 75% 42%;
+    --input: 211 26% 84%;
+    --popover: var(--background);
+    --popover-foreground: var(--foreground);
+    --radius: 1.5rem;
+    --summary: #142640;
+    --income: #08734f;
+  }
+  :root[data-theme="navy"] {
+    color-scheme: dark;
+    --summary: #1b3451;
+    --income: #80edbb;
+    --background: 216 54% 10%;
+    --foreground: 222 100% 98%;
     --card: 222 27% 10%;
     --card-foreground: 210 40% 96%;
     --border: 220 24% 16%;
     --primary: 150 62% 80%;
     --primary-foreground: 222 46% 5%;
     --muted: 221 23% 18%;
-    --muted-foreground: 221 14% 62%;
+    --muted-foreground: 212 32% 78%;
     --destructive: 0 84% 60%;
     --destructive-foreground: 0 0% 100%;
     --accent: 214 60% 72%;
@@ -56,17 +84,6 @@ body {
 .pb-safe-8  { padding-bottom: max(2rem,   calc(2rem   + env(safe-area-inset-bottom, 0px))); }
 .pb-safe-10 { padding-bottom: max(2.5rem, calc(2.5rem + env(safe-area-inset-bottom, 0px))); }
 
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  background:
-    radial-gradient(circle at 75% 0%, rgba(173, 248, 205, 0.22), transparent 26rem),
-    linear-gradient(90deg, rgba(188, 163, 255, 0.16), transparent 8rem);
-  z-index: -1;
-}
-
 /* Custom scrollbar */
 ::-webkit-scrollbar {
   width: 5px;
@@ -94,18 +111,16 @@ body::before {
 /* Date input */
 input[type="date"],
 input[type="datetime-local"] {
-  color-scheme: dark;
+  color-scheme: inherit;
 }
 input[type="date"]::-webkit-calendar-picker-indicator,
 input[type="datetime-local"]::-webkit-calendar-picker-indicator {
-  filter: invert(0.6);
   cursor: pointer;
   border-radius: 4px;
   padding: 2px;
 }
 input[type="date"]::-webkit-calendar-picker-indicator:hover,
 input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
-  filter: invert(0.9);
   background: hsl(var(--muted));
 }
 

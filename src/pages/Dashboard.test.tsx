@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Dashboard } from './Dashboard'
@@ -19,7 +19,8 @@ vi.mock('@/lib/queries', () => ({
     { id: 'learning', name: 'Learning', yearly_allocated: 500000, budget_period: 'monthly', color: '#93C5FD' },
   ] }),
   useAppSettings: () => ({ data: { user_name: '', email: '', currency: 'IDR', base_currency: 'IDR' } }),
-  useWallets: () => ({ data: [] }),
+  useWallets: () => ({ data: [{ id:'cash',name:'Bali',group_name:'Indonesia',currency:'IDR'}] }),
+  useMarkReviewed: () => ({ mutateAsync: vi.fn() }),
   useRecurringRules: () => ({ data: [] }),
   useNetWorthSnapshots: () => ({ data: [] }),
 
@@ -54,38 +55,47 @@ vi.mock('@/lib/ai', () => ({
 
 describe('Dashboard', () => {
   beforeEach(() => {
-    txState.txs = [...DEFAULT_TXS]
+    localStorage.clear()
+    txState.txs = DEFAULT_TXS.map(t => ({...t, wallet_id:'cash', date:'2026-05-20'}))
   })
 
-  it('shows greeting and stat cards', () => {
-    render(<MemoryRouter><Dashboard /></MemoryRouter>)
-    expect(screen.getByRole('heading', { name: /Good (morning|afternoon|evening)/ })).toBeInTheDocument()
-    // Stat card label + the net-worth trend card title
-    expect(screen.getAllByText('Net worth').length).toBeGreaterThan(0)
-    expect(screen.getByText('This month')).toBeInTheDocument()
-  })
+  const renderHome = () => render(<MemoryRouter initialEntries={['/?from=2026-05-01&to=2026-05-31']}><Dashboard /></MemoryRouter>)
 
-  it('shows recent activity and budget health', () => {
-    render(<MemoryRouter><Dashboard /></MemoryRouter>)
-    expect(screen.getByText('Recent activity')).toBeInTheDocument()
-    expect(screen.getByText('Budget health')).toBeInTheDocument()
+  it('opens All wallets with one monthly summary and activity in place of charts', () => {
+    renderHome()
+    expect(screen.getByRole('button', {name: 'All wallets'})).toBeInTheDocument()
+    expect(screen.getByText('Monthly spending')).toBeInTheDocument()
+    expect(screen.getByText('IDR 300,000')).toBeInTheDocument()
     expect(screen.getByText('Lunch')).toBeInTheDocument()
+    expect(screen.queryByText('Spending trend')).not.toBeInTheDocument()
   })
 
-  it('shows an empty state when nothing was spent in the last 7 days', () => {
-    render(<MemoryRouter><Dashboard /></MemoryRouter>)
-    expect(screen.getByText('Spending trend')).toBeInTheDocument()
-    expect(screen.getByText('No spending in the last 7 days.')).toBeInTheDocument()
+  it('changes group and returns to combined results through one selector', () => {
+    renderHome()
+    fireEvent.click(screen.getByText('All wallets'))
+    fireEvent.click(screen.getByText('Taiwan'))
+    expect(screen.getByText('No transactions in this period')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Taiwan'))
+    fireEvent.click(screen.getByText('All wallets'))
+    expect(screen.getByText('Course')).toBeInTheDocument()
   })
 
-  it('renders the trend bars for recent spending', () => {
-    const today = new Date()
-    const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`
-    txState.txs = [...DEFAULT_TXS, { id: 'tx-today', description: 'Coffee', amount: 50000, original_amount: 50000, original_currency: 'IDR', type: 'expense', category: 'Food', date: todayStr, needs_review: false }]
+  it('masks period, day and transaction values across theme changes', () => {
+    renderHome()
+    fireEvent.click(screen.getByLabelText('Hide amounts'))
+    fireEvent.click(screen.getByLabelText('Navy theme'))
+    expect(screen.queryByText(/,000/)).not.toBeInTheDocument()
+    expect(document.documentElement.dataset.theme).toBe('navy')
+    fireEvent.click(screen.getByLabelText('Show amounts'))
+    expect(screen.getByText('IDR 300,000 spent')).toBeInTheDocument()
+  })
 
-    render(<MemoryRouter><Dashboard /></MemoryRouter>)
-    expect(screen.getByRole('img', { name: /Daily spending for the last 7 days/ })).toHaveClass('pt-6')
-    expect(screen.getByText('dashed line = 7-day average')).toBeInTheDocument()
-    expect(screen.queryByText('No spending in the last 7 days.')).not.toBeInTheDocument()
+  it('loads more than five rows and calculates totals over every page', () => {
+    txState.txs = Array.from({length:61}, (_,i) => ({...txState.txs[0],id:String(i)}))
+    renderHome()
+    expect(screen.getAllByText('Lunch')).toHaveLength(60)
+    expect(screen.getByText('IDR 6,100,000')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Load more (1)'))
+    expect(screen.getAllByText('Lunch')).toHaveLength(61)
   })
 })

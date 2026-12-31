@@ -1,0 +1,28 @@
+.activity { overflow-wrap: anywhere; }
+.activity button { min-height: 44px; min-width: 44px; }
+.activity button:focus-visible, .activity summary:focus-visible { outline: 3px solid hsl(var(--ring)); outline-offset: 2px; }
+.activity button > svg:only-child { margin: auto; width: 20px; }
+.activity input, .activity select {
+  width: 100%; min-width: 0; min-height: 44px; font-size: 16px;
+  border: 1px solid hsl(var(--input)); border-radius: 12px;
+  background: hsl(var(--secondary)); padding: 8px 12px;
+}
+.activity label { display: block; min-width: 0; }
+.activity-summary {
+  background: var(--summary); color: white; padding: 8px 18px 18px;
+  border-radius: 22px; margin: 6px 0;
+}
+.activity-row { display: flex; flex: 1; min-width: 0; gap: 10px; align-items: center;
+  padding: 9px 0; text-align: left; font-size: 16px; border-bottom: 1px solid hsl(var(--border)); }
+.activity .activity-row { min-height: 70px; }
+.activity-row small { display: block; color: hsl(var(--muted-foreground)); font-weight: 500; margin-top: 3px; }
+.activity-icon {
+  flex: none; width: 39px; height: 39px; border-radius: 50%; display: grid; place-items: center;
+  background: hsl(var(--primary) / .12); color: hsl(var(--primary));
+}
+.activity-row:hover, .activity-row[aria-pressed=true] { background: hsl(var(--secondary)); }
+@media (max-width: 360px) {
+  .activity-icon { width: 32px; height: 32px; }
+  .activity-row { gap: 6px; }
+  .activity-summary { padding-inline: 12px; }
+}
