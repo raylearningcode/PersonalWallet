@@ -4,7 +4,7 @@ import { BrowserRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import './index.css'
 
-const queryClient = new QueryClient()
+const createClient = () => new QueryClient({ defaultOptions: { queries: { networkMode: 'always' }, mutations: { networkMode: 'always' } } })
 
 const rootEl = document.getElementById('root')!
 
@@ -24,15 +24,26 @@ function showBootError(message: string) {
 async function boot() {
   try {
     const { App } = await import('./App')
-    ReactDOM.createRoot(rootEl).render(
+    const { supabase } = await import('./lib/supabase')
+    const root = ReactDOM.createRoot(rootEl)
+    let active: string | undefined
+    // A separate client and component tree per owner isolates even in-flight queries.
+    supabase.auth.onAuthStateChange((_event, session) => {
+      const owner = session?.user.id ?? 'guest'
+      if (active === owner) return
+      active = owner
+      const queryClient = createClient()
+      queryClient.setQueryData(['auth_session'], session)
+      root.render(
       <React.StrictMode>
-        <QueryClientProvider client={queryClient}>
+        <QueryClientProvider key={owner} client={queryClient}>
           <BrowserRouter>
             <App />
           </BrowserRouter>
         </QueryClientProvider>
       </React.StrictMode>,
-    )
+      )
+    })
   } catch (err) {
     console.error('App failed to boot:', err)
     showBootError(err instanceof Error ? err.message : 'Unknown startup error')

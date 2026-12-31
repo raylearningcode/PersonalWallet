@@ -48,47 +48,59 @@ export type QueuedMutation = {
   timestamp: number
   /** Number of times this item has failed with a transient (non-network) error. Defaults to 0. */
   attempts?: number
+  status?: 'review' | 'retry' | 'auth'
 }
 
-export function getQueue(): QueuedMutation[] {
-  try {
-    const raw = localStorage.getItem(QUEUE_KEY)
-    if (!raw) return []
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    // Tolerate malformed entries — keep only entries that look like mutations
-    return parsed.filter((e: unknown): e is QueuedMutation =>
-      e !== null && typeof e === 'object' &&
-      typeof (e as Record<string, unknown>).op === 'string' &&
-      typeof (e as Record<string, unknown>).table === 'string'
-    )
-  } catch { return [] }
+const OP_PREFIX = 'finpath_operation:'
+
+function valid(item: unknown): item is QueuedMutation {
+  if (!item || typeof item !== 'object') return false
+  const op = item as QueuedMutation
+  return !!op.id && !!op.userId && !!op.table && ['insert','update','upsert','delete'].includes(op.op)
 }
 
-function notifyQueueChange() {
-  if (typeof window === 'undefined') return
-  window.dispatchEvent(new CustomEvent(SYNC_QUEUE_CHANGE_EVENT, { detail: { count: getQueue().length } }))
+// Keep the old queue intact. A per-operation record overrides a legacy entry,
+// so another tab appending an operation cannot overwrite the whole queue.
+export function getQueue(owner?: string): QueuedMutation[] {
+  const items = new Map<string, QueuedMutation>()
+  const legacy = localStorage.getItem(QUEUE_KEY)
+  if (legacy) {
+    try {
+      const rows: unknown = JSON.parse(legacy)
+      if (Array.isArray(rows)) for (const row of rows) if (valid(row)) items.set(row.id, row)
+    } catch { /* preserve invalid originals for recovery */ }
+  }
+  for (const key of Object.keys(localStorage)) {
+    if (!key.startsWith(OP_PREFIX)) continue
+    const value = localStorage.getItem(key)
+    if (!value) continue
+    const op: unknown = JSON.parse(value)
+    if (value === 'null') items.delete(key.slice(OP_PREFIX.length))
+    else if (valid(op)) items.set(op.id, op)
+  }
+  return Array.from(items.values()).filter(i => !owner || i.userId === owner).sort((a,b) => a.timestamp - b.timestamp)
+}
+
+function notifyQueueChange(owner: string) {
+  window.dispatchEvent(new CustomEvent(SYNC_QUEUE_CHANGE_EVENT, { detail: { count: getQueue(owner).length } }))
+}
+
+export function storeOperation(item: QueuedMutation) {
+  localStorage.setItem(OP_PREFIX + item.id, JSON.stringify(item))
+  notifyQueueChange(item.userId)
 }
 
 export function enqueue(mutation: Omit<QueuedMutation, 'id' | 'timestamp'>) {
-  const queue = getQueue()
-  queue.push({ ...mutation, id: crypto.randomUUID(), timestamp: Date.now() })
-  try {
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(queue))
-    notifyQueueChange()
-  } catch (err) {
-    console.warn('Failed to enqueue mutation:', err instanceof Error ? err.message : 'Unknown error')
-  }
+  const timestamp = Math.max(Date.now(), (getQueue(mutation.userId).at(-1)?.timestamp ?? 0) + 1)
+  storeOperation({ ...mutation, id: crypto.randomUUID(), timestamp })
 }
 
 export function removeFromQueue(id: string) {
-  const queue = getQueue().filter(item => item.id !== id)
-  try {
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(queue))
-    notifyQueueChange()
-  } catch (err) {
-    console.warn('Failed to remove from queue:', err instanceof Error ? err.message : 'Unknown error')
-  }
+  const op = getQueue().find(i => i.id === id)
+  if (!op) return
+  if (localStorage.getItem(QUEUE_KEY)?.includes(id)) localStorage.setItem(OP_PREFIX + id, 'null')
+  else localStorage.removeItem(OP_PREFIX + id)
+  notifyQueueChange(op.userId)
 }
 
 // ─── Network detection ────────────────────────────────────────────────────────

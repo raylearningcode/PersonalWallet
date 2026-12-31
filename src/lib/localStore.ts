@@ -5,20 +5,12 @@ import { todayLocal } from './utils'
 const PFX = 'finpath_guest_'
 
 function load<T>(key: string, fallback: T): T {
-  try {
-    const raw = typeof window !== 'undefined' ? localStorage.getItem(PFX + key) : null
-    return raw ? (JSON.parse(raw) as T) : fallback
-  } catch {
-    return fallback
-  }
+  const raw = localStorage.getItem(PFX + key)
+  return raw === null ? fallback : JSON.parse(raw) as T
 }
 
 function save<T>(key: string, value: T): void {
-  try {
-    if (typeof window !== 'undefined') localStorage.setItem(PFX + key, JSON.stringify(value))
-  } catch {
-    // storage full or unavailable
-  }
+  localStorage.setItem(PFX + key, JSON.stringify(value))
 }
 
 function newId() {

@@ -1,3 +1,4 @@
+import { unresolvedPostings } from '@/lib/activity'
 import { useEffect, useMemo, useRef, useState, type ElementType } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -37,7 +38,7 @@ import { processSyncQueue } from '@/lib/syncQueue'
 import { getWalletBalances } from '@/lib/financeOs'
 import { safeGet, todayLocal } from '@/lib/utils'
 import { saveGeminiKey, isAiConfigured } from '@/lib/ai'
-import { deleteAccountAndData, clearLocalFinPathKeys } from '@/lib/account'
+import { deleteAccountAndData } from '@/lib/account'
 import { clearGuestData } from '@/lib/localStore'
 
 const tabs = ['profile', 'wallets', 'categories', 'security', 'backup', 'ai'] as const
@@ -168,7 +169,7 @@ export function Settings() {
   const backupFileRef = useRef<HTMLInputElement>(null)
   const [backupPreview, setBackupPreview] = useState<null | { wallets: number; categories: number; transactions: number; rules: number; parsed: unknown }>(null)
   const [lastExportDate, setLastExportDate] = useState(() => safeGet('finpath_last_export') ?? '')
-  const [queueCount, setQueueCount] = useState(() => getQueue().length)
+  const [queueCount, setQueueCount] = useState(() => getQueue(session?.user.id ?? 'guest').length)
   const [online, setOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine)
   const [syncingOfflineQueue, setSyncingOfflineQueue] = useState(false)
   const [pinInput, setPinInput] = useState('')
@@ -189,6 +190,8 @@ export function Settings() {
     id: string
     name: string
   }>(null)
+  const unresolved = unresolvedPostings(wallets, transactions).length
+  const lockedBase = transactions.length > 0 || wallets.some(w => w.balance !== 0)
   const walletBalances = getWalletBalances(wallets, transactions)
 
   const walletGroups = useMemo(() => {
@@ -203,16 +206,15 @@ export function Settings() {
 
   useEffect(() => {
     setName(settings?.user_name ?? '')
-    const rawBase = settings?.base_currency ?? 'IDR'
-    const rawView = settings?.currency ?? 'IDR'
-    setBaseCurrency(rawBase !== 'IDR' ? rawBase : rawView)
+    setBaseCurrency(settings?.base_currency ?? settings?.currency ?? 'IDR')
   }, [settings, session])
 
   useEffect(() => {
     const refreshSyncState = () => {
-      setQueueCount(getQueue().length)
+      setQueueCount(getQueue(session?.user.id ?? 'guest').length)
       setOnline(typeof navigator === 'undefined' ? true : navigator.onLine)
     }
+    refreshSyncState()
     window.addEventListener(SYNC_QUEUE_CHANGE_EVENT, refreshSyncState)
     window.addEventListener('storage', refreshSyncState)
     window.addEventListener('online', refreshSyncState)
@@ -223,19 +225,21 @@ export function Settings() {
       window.removeEventListener('online', refreshSyncState)
       window.removeEventListener('offline', refreshSyncState)
     }
-  }, [])
+  }, [session])
 
   const handleSyncNow = async () => {
     if (!online || queueCount === 0 || syncingOfflineQueue) return
     setSyncingOfflineQueue(true)
     try {
       const count = await processSyncQueue()
-      setQueueCount(getQueue().length)
+      setQueueCount(getQueue(session?.user.id ?? 'guest').length)
       if (count > 0) {
         queryClient.invalidateQueries()
         toast.success(`Synced ${count} pending change${count !== 1 ? 's' : ''}`)
-      } else if (getQueue().length === 0) {
+      } else if (getQueue(session?.user.id ?? 'guest').length === 0) {
         toast.success('Everything is already synced')
+      } else {
+        toast.error('Changes remain on this device. Check your sign-in or review pending changes.')
       }
     } catch {
       toast.error('Sync failed — will retry when back online')
@@ -249,8 +253,8 @@ export function Settings() {
     user_name: name,
     email: session?.user.email || '',
     theme: settings?.theme ?? 'dark',
-    base_currency: baseCurrency,
-    currency: baseCurrency,
+    base_currency: settings?.base_currency ?? money.baseCurrency,
+    currency: settings?.currency ?? money.baseCurrency,
     year_start: settings?.year_start ?? '',
     default_view: settings?.default_view ?? '',
     notifications: settings?.notifications ?? '',
@@ -269,8 +273,9 @@ export function Settings() {
   }
 
   const saveCurrency = async () => {
+    if (lockedBase) return
     try {
-      await saveSettings.mutateAsync(baseSettings)
+      await saveSettings.mutateAsync({ id: settings?.id, base_currency: baseCurrency, currency: baseCurrency })
       toast.success('Currency saved')
     } catch {
       toast.error('Something went wrong — please try again')
@@ -309,8 +314,6 @@ export function Settings() {
     setDeletingAccount(true)
     try {
       await deleteAccountAndData()
-      clearLocalFinPathKeys()
-      clearGuestData()
       toast.success('Account and all data deleted')
       navigate('/auth', { replace: true })
     } catch {
@@ -321,7 +324,6 @@ export function Settings() {
 
   const handleClearGuestData = () => {
     clearGuestData()
-    clearLocalFinPathKeys()
     toast.success('Local data cleared')
     navigate('/auth', { replace: true })
   }
@@ -898,8 +900,8 @@ export function Settings() {
               </div>
 
               <div className="space-y-2">
-                <Label className="text-sm text-muted-foreground">Main currency <span className="font-normal">(all amounts stored and shown in this)</span></Label>
-                <Select value={baseCurrency} onValueChange={setBaseCurrency}>
+                <Label className="text-sm text-muted-foreground">Main currency <span className="font-normal">{lockedBase ? '(locked to preserve saved reports)' : '(reporting currency)'}</span></Label>
+                <Select disabled={lockedBase} value={baseCurrency} onValueChange={setBaseCurrency}>
                   <SelectTrigger aria-label="Main currency" className="h-12 rounded-2xl bg-secondary font-extrabold">
                     <SelectValue />
                   </SelectTrigger>
@@ -908,7 +910,7 @@ export function Settings() {
                   </SelectContent>
                 </Select>
               </div>
-              <Button onClick={saveCurrency} disabled={saveSettings.isPending}>Save currency</Button>
+              <Button onClick={saveCurrency} disabled={lockedBase || saveSettings.isPending}>Save currency</Button>
             </CardContent>
           </Card>
         </>
@@ -1054,6 +1056,7 @@ export function Settings() {
             </div>
             )}
             <div className="space-y-2 pr-1">
+              {unresolved > 0 && <p role="status">{unresolved} entries need settlement review. Balances exclude their unknown amounts.</p>}
               {walletGroups.map(group => (
                 <div key={group.type}>
                   <p className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">

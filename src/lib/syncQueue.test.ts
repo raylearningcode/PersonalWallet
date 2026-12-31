@@ -4,12 +4,12 @@ import { processSyncQueue } from './syncQueue'
 
 const QUEUE_KEY = 'finpath_sync_queue'
 
-const mockSupabase = vi.hoisted(() => ({ from: vi.fn() }))
+const mockSupabase = vi.hoisted(() => ({ from: vi.fn(), session: vi.fn() }))
 
 vi.mock('./supabase', () => ({
   supabase: {
     from: mockSupabase.from,
-    auth: { getSession: vi.fn() },
+    auth: { getSession: mockSupabase.session },
   },
 }))
 
@@ -23,6 +23,7 @@ function makeTable(results: Array<Record<string, unknown>>): Record<string, unkn
     update: vi.fn(() => builder),
     delete: vi.fn(() => builder),
     upsert: vi.fn(() => builder),
+    select: vi.fn(() => builder),
     eq: vi.fn(() => builder),
   }
   builder.then = (onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
@@ -33,6 +34,7 @@ function makeTable(results: Array<Record<string, unknown>>): Record<string, unkn
 beforeEach(() => {
   localStorage.clear()
   mockSupabase.from.mockReset()
+  mockSupabase.session.mockResolvedValue({ data: { session: { user: { id: 'u1' } } } })
 })
 
 describe('isNetworkError', () => {
@@ -76,7 +78,7 @@ describe('queue change notifications', () => {
     const handler = vi.fn()
     window.addEventListener(SYNC_QUEUE_CHANGE_EVENT, handler)
 
-    enqueue({ table: 'transactions', op: 'insert', data: { amount: 100 }, userId: 'u1' })
+    enqueue({ table: 'transactions', op: 'insert', data: { id: 'new', amount: 100 }, userId: 'u1' })
     const [queued] = getQueue()
     removeFromQueue(queued.id)
 
@@ -92,9 +94,9 @@ describe('processSyncQueue', () => {
   it('re-enqueues transient non-network failures with an incremented attempts counter', async () => {
     mockSupabase.from.mockReturnValue(makeTable([
       { error: { code: '500', message: 'Internal Server Error' } },
-      { error: null },
+      { error: null, data: [{id: "new"}] },
     ]))
-    enqueue({ table: 'transactions', op: 'insert', data: { amount: 100 }, userId: 'u1' })
+    enqueue({ table: 'transactions', op: 'insert', data: { id: 'new', amount: 100 }, userId: 'u1' })
 
     const count = await processSyncQueue()
     expect(count).toBe(0)
@@ -107,38 +109,27 @@ describe('processSyncQueue', () => {
     expect(getQueue()).toHaveLength(0)
   })
 
-  it('drops items on known-permanent failures (Supabase 23505, HTTP 4xx except 429)', async () => {
-    mockSupabase.from.mockReturnValue(makeTable([
-      { error: { code: '23505', message: 'duplicate key' } },   // update: duplicate
-      { error: { status: 404, message: 'Not found' } },         // delete: 404
-      { error: { status: 429, message: 'Too many requests' } }, // upsert: rate-limited → retried
-    ]))
-    enqueue({ table: 'transactions', op: 'update', data: { amount: 1 }, matchId: 'x', userId: 'u1' })
-    enqueue({ table: 'transactions', op: 'delete', matchId: 'x', userId: 'u1' })
-    enqueue({ table: 'plans', op: 'upsert', data: { year: 2026 }, userId: 'u1', upsertConflict: 'user_id' })
-
-    const count = await processSyncQueue()
-    expect(count).toBe(2) // 23505 + 404 dropped, 429 re-enqueued
-    const queue = getQueue()
-    expect(queue).toHaveLength(1)
-    expect(queue[0].op).toBe('upsert')
-    expect(queue[0].attempts).toBe(1)
+  it.each([401, 403, 404, 429, 500, 23505, 0])('keeps refused or unconfirmed writes (%i) ahead of edits', async status => {
+    const result = status ? { error: { status, code: String(status) } } : { data: [], error: null }
+    mockSupabase.from.mockReturnValue(makeTable(Array(5).fill(result)))
+    enqueue({ table: 'transactions', op: 'insert', data: { id: 'x' }, userId: 'u1' })
+    enqueue({ table: 'transactions', op: 'update', data: { amount: 5 }, matchId: 'x', userId: 'u1' })
+    const [first] = getQueue()
+    for (let i = 0; i < 5; i++) expect(await processSyncQueue()).toBe(0)
+    expect(getQueue()[0].id).toBe(first.id)
+    expect(getQueue()[1].attempts).toBeUndefined()
+    expect(getQueue()).toHaveLength(2)
   })
 
-  it('drops an item after MAX_ATTEMPTS (5) transient failures', async () => {
-    const transient = { error: { code: '500', message: 'Internal Server Error' } }
-    mockSupabase.from.mockReturnValue(makeTable(Array(5).fill(transient)))
-    enqueue({ table: 'transactions', op: 'insert', data: { amount: 100 }, userId: 'u1' })
-
-    for (let i = 1; i <= 4; i++) {
-      const count = await processSyncQueue()
-      expect(count).toBe(0)
-      expect(getQueue()).toHaveLength(1)
-      expect(getQueue()[0].attempts).toBe(i)
-    }
-    const count = await processSyncQueue() // 5th failure: retries exhausted
-    expect(count).toBe(1)
-    expect(getQueue()).toHaveLength(0)
+  it('isolates pending work and propagates failed writes', async () => {
+    enqueue({ table: 'transactions', op: 'delete', matchId: 'x', userId: 'u2' })
+    expect(await processSyncQueue()).toBe(0)
+    expect(mockSupabase.from).not.toHaveBeenCalled()
+    expect(getQueue('u2')).toHaveLength(1)
+    expect(getQueue('u1')).toHaveLength(0)
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
+    expect(() => enqueue({ table: 'transactions', op: 'delete', matchId: 'z', userId: 'u1' })).toThrow('quota')
+    spy.mockRestore()
   })
 
   it('breaks on network errors and leaves the queue untouched', async () => {
@@ -146,7 +137,7 @@ describe('processSyncQueue', () => {
     mockSupabase.from.mockImplementationOnce(() => {
       throw new TypeError('Failed to fetch')
     })
-    enqueue({ table: 'transactions', op: 'insert', data: { amount: 100 }, userId: 'u1' })
+    enqueue({ table: 'transactions', op: 'insert', data: { id: 'new', amount: 100 }, userId: 'u1' })
 
     const count = await processSyncQueue()
     expect(count).toBe(0)

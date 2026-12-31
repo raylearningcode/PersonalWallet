@@ -1,94 +1,61 @@
 import { supabase } from './supabase'
-import { enqueue, getQueue, isNetworkError, removeFromQueue } from './offlineCache'
-import type { QueuedMutation } from './offlineCache'
+import { getQueue, isNetworkError, removeFromQueue, storeOperation, type QueuedMutation } from './offlineCache'
 
-/** Give up on a queue item after this many transient non-network failures. */
-const MAX_ATTEMPTS = 5
-/** Supabase error codes that are known-permanent and should never be retried. */
-const PERMANENT_ERROR_CODES = new Set(['23505', '404'])
-
-/**
- * Known-permanent failures: HTTP 4xx responses (except 429 rate-limit) and
- * Supabase error codes 23505 (duplicate key) / 404 (missing row).
- * Everything else that is not a network error is treated as transient and retried.
- */
-function isPermanentFailure(e: unknown): boolean {
-  if (e === null || typeof e !== 'object') return false
-  const err = e as Record<string, unknown>
-  if (typeof err.code === 'string' && PERMANENT_ERROR_CODES.has(err.code)) return true
-  const status =
-    typeof err.status === 'number' ? err.status
-    : typeof err.statusCode === 'number' ? err.statusCode
-    : 0
-  return status >= 400 && status < 500 && status !== 429
+async function owner() {
+  const { data, error } = await supabase.auth.getSession()
+  return error ? null : data.session?.user.id
 }
 
-function reenqueueForRetry(item: QueuedMutation, attempts: number) {
-  enqueue({
-    table: item.table,
-    op: item.op,
-    data: item.data,
-    matchId: item.matchId,
-    upsertConflict: item.upsertConflict,
-    userId: item.userId,
-    attempts,
-  })
+async function send(item: QueuedMutation) {
+  const { table, op, userId, matchId, upsertConflict } = item
+  const payload = { ...item.data, user_id: userId }
+  if (item.data?.user_id && item.data.user_id !== userId) throw { status: 403 }
+  const query = supabase.from(table)
+  const result = op === 'insert' ? query.insert(payload)
+    : op === 'upsert' ? query.upsert(payload, upsertConflict ? { onConflict: upsertConflict } : undefined)
+    : (op === 'update' ? query.update(payload) : query.delete()).eq('id', matchId!).eq('user_id', userId)
+  const { error, data, status } = await result.select('id')
+  if (error) throw { ...error, status: status || error.status }
+  const expected = matchId ?? item.data?.id
+  if (data?.length !== 1 || (expected && expected !== data[0].id)) throw { status: 409 }
 }
 
-export async function processSyncQueue(): Promise<number> {
-  const queue = getQueue()
-  if (queue.length === 0) return 0
-
-  let processed = 0
-  for (const item of queue) {
-    if ((item.attempts ?? 0) >= MAX_ATTEMPTS) {
-      // Retries exhausted — never process this item again
-      removeFromQueue(item.id)
-      processed++
+async function replay(userId: string) {
+  const blocked = new Set<string>()
+  let confirmed = 0
+  for (const item of getQueue(userId)) {
+    const key = item.table + ':' + (item.matchId ?? item.data?.id ?? item.upsertConflict ?? '')
+    if (blocked.has(key)) continue
+    if (await owner() !== userId) break
+    try {
+      await send(item)
+    } catch (err) {
+      if (isNetworkError(err) || await owner() !== userId) break
+      const { status, code } = err as { status?: number; code?: string }
+      const attempts = (item.attempts ?? 0) + 1
+      const permanent = code === '23505' || (status && status >= 400 && status < 500 && status !== 429)
+      storeOperation({ ...item, attempts, status: status === 401 ? 'auth' : permanent || attempts >= 5 ? 'review' : 'retry' })
+      if (status === 401) break
+      blocked.add(key)
       continue
     }
-    try {
-      if (item.op === 'insert') {
-        const { error } = await supabase.from(item.table).insert(item.data as Record<string, unknown>)
-        if (error && error.code !== '23505') throw error // ignore duplicate inserts
-      } else if (item.op === 'update') {
-        const { error } = await supabase
-          .from(item.table)
-          .update(item.data as Record<string, unknown>)
-          .eq('id', item.matchId!)
-          .eq('user_id', item.userId)
-        if (error) throw error
-      } else if (item.op === 'delete') {
-        const { error } = await supabase
-          .from(item.table)
-          .delete()
-          .eq('id', item.matchId!)
-          .eq('user_id', item.userId)
-        if (error) throw error
-      } else if (item.op === 'upsert') {
-        const opts = item.upsertConflict ? { onConflict: item.upsertConflict } : undefined
-        const { error } = await supabase.from(item.table).upsert(item.data as Record<string, unknown>, opts)
-        if (error) throw error
-      }
-      removeFromQueue(item.id)
-      processed++
-    } catch (e) {
-      if (isNetworkError(e)) break // still offline, stop here
-      if (isPermanentFailure(e)) {
-        // Known-permanent failure (duplicate key, missing row, client 4xx) — drop
-        removeFromQueue(item.id)
-        processed++
-        continue
-      }
-      // Transient non-network failure — keep the item with an incremented retry counter
-      removeFromQueue(item.id)
-      const attempts = (item.attempts ?? 0) + 1
-      if (attempts >= MAX_ATTEMPTS) {
-        processed++ // retries exhausted — drop so it can't block the queue
-      } else {
-        reenqueueForRetry(item, attempts)
-      }
-    }
+    if (await owner() !== userId) break
+    removeFromQueue(item.id)
+    confirmed++
   }
-  return processed
+  return confirmed
+}
+
+const running = new Map<string, Promise<number>>()
+
+export async function processSyncQueue(): Promise<number> {
+  const id = await owner()
+  if (!id) return 0
+  const current = running.get(id)
+  if (current) return current
+  const job = navigator.locks
+    ? navigator.locks.request('finpath-sync:' + id, () => replay(id))
+    : replay(id)
+  running.set(id, job)
+  try { return await job } finally { running.delete(id) }
 }

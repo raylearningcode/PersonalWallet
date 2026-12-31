@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Settings } from './Settings'
 
-const authSessionState = vi.hoisted(() => ({ value: null as { user: { email: string } } | null }))
+const authSessionState = vi.hoisted(() => ({ value: null as { user: { id: string; email: string } } | null }))
 const { processSyncQueue } = vi.hoisted(() => ({ processSyncQueue: vi.fn() }))
 
 const renderSettings = (initialPath = '/settings') => {
@@ -60,8 +60,8 @@ useRecurringRules: () => ({ data: [] }),
   useInvestmentConfig: () => ({ data: null }),
   useEstimationPlans: () => ({ data: [] }),
   useTransactions: () => ({ data: [
-    { id: 'tx-1', description: 'Salary', amount: 2200000, original_amount: 4000, original_currency: 'TWD', type: 'income', category: 'Wage', wallet_id: 'cash', transfer_wallet_id: null, date: '2026-05-20', needs_review: false },
-    { id: 'tx-2', description: 'Food', amount: 550000, original_amount: 1000, original_currency: 'TWD', type: 'expense', category: 'Food', wallet_id: 'cash', transfer_wallet_id: null, date: '2026-05-21', needs_review: false },
+    { id: 'tx-1', description: 'Salary', amount: 2200000, original_amount: 2200000, original_currency: 'IDR', type: 'income', category: 'Wage', wallet_id: 'cash', transfer_wallet_id: null, date: '2026-05-20', needs_review: false },
+    { id: 'tx-2', description: 'Food', amount: 550000, original_amount: 550000, original_currency: 'IDR', type: 'expense', category: 'Food', wallet_id: 'cash', transfer_wallet_id: null, date: '2026-05-21', needs_review: false },
   ] }),
   useAddWallet: () => ({ mutateAsync: addWallet, isPending: false }),
   useDeleteWallet: () => ({ mutate: deleteWallet }),
@@ -110,17 +110,12 @@ describe('Settings', () => {
     expect(deleteCategory).toHaveBeenCalledWith('income')
   })
 
-  it('saves a selected currency without unused preference fields', () => {
+  it('protects the reporting currency after activity', () => {
     renderSettings()
 
-    fireEvent.click(screen.getByRole('combobox', { name: 'Main currency' }))
-    fireEvent.click(screen.getByRole('option', { name: 'TWD' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Save currency' }))
-
-    expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({
-      base_currency: 'TWD',
-      currency: 'TWD',
-    }))
+    expect(screen.getByRole('combobox', { name: 'Main currency' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Save currency' })).toBeDisabled()
+    expect(saveSettings).not.toHaveBeenCalled()
     expect(screen.queryByText('Year start')).not.toBeInTheDocument()
     expect(screen.queryByText('Default view')).not.toBeInTheDocument()
     expect(screen.queryByText('Notifications')).not.toBeInTheDocument()
@@ -191,7 +186,7 @@ describe('Settings', () => {
   })
 
   it('shows live offline sync status and lets signed-in users sync queued changes', async () => {
-    authSessionState.value = { user: { email: 'me@example.com' } }
+    authSessionState.value = { user: { id: 'u1', email: 'me@example.com' } }
     localStorage.setItem('finpath_sync_queue', JSON.stringify([
       { id: 'q1', table: 'transactions', op: 'insert', userId: 'u1', timestamp: 1 },
     ]))
@@ -221,7 +216,7 @@ describe('Settings danger zone', () => {
   })
 
   it('requires typing DELETE before account deletion is enabled', () => {
-    authSessionState.value = { user: { email: 'me@example.com' } }
+    authSessionState.value = { user: { id: 'u1', email: 'me@example.com' } }
     renderSettings()
     fireEvent.click(screen.getByRole('button', { name: 'Profile' }))
     const btn = screen.getByRole('button', { name: 'Delete account & all data' })

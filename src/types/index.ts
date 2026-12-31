@@ -1,4 +1,7 @@
 export interface Transaction {
+  rate_idr_per_twd?: string | null
+  destination_amount?: number | null
+  cash_receipt?: { bills: number; coins: number; billsBack: number; coinsBack: number } | null
   id: string
   user_id?: string | null
   description: string
@@ -22,11 +25,13 @@ export interface Transaction {
 }
 
 export interface SplitPortion {
+  original_amount?: number
   category: string
   amount: number
 }
 
 export interface WalletSplit {
+  original_amount?: number
   wallet_id: string
   amount: number
 }
@@ -57,6 +62,8 @@ export interface RecurringRule {
 export type CashRole = 'notes' | 'coins' | 'mixed' | 'digital_cash'
 
 export interface Wallet {
+  group_name?: string | null
+  archived?: boolean
   id: string
   user_id?: string | null
   name: string

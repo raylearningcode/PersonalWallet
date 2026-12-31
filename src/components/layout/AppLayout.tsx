@@ -35,9 +35,7 @@ const QUICK_ACTIONS: { type: QuickActionType; label: string; description: string
   { type: 'subscription', label: 'Add subscription', description: 'Track recurring bill or income', color: '#FADBEA', Icon: RefreshCw, to: '/subscriptions' },
 ]
 
-const LAST_QUICK_ACTION_KEY = 'finpath_last_quick_action'
 const QUICK_ACTION_HINT_KEY = 'finpath_quick_action_hint_seen'
-const QUICK_ACTION_TYPES = new Set(QUICK_ACTIONS.map(action => action.type))
 
 function ResponsiveToaster() {
   const isDesktop = useIsDesktop()
@@ -94,7 +92,6 @@ export function AppLayout() {
   useKeyboardShortcuts(shortcutHandlers)
 
   const openQuickAction = (actionType: QuickAddType | 'cash') => {
-    localStorage.setItem(LAST_QUICK_ACTION_KEY, actionType)
     setQuickAddType(actionType === 'cash' ? 'expense' : actionType)
     setQuickAddCash(actionType === 'cash')
     setQuickAddOpen(true)
@@ -110,10 +107,6 @@ export function AppLayout() {
     const handler = (e: Event) => setQuickAddKeypadOpen((e as CustomEvent<{ active: boolean }>).detail.active)
     window.addEventListener('finpath-keypad-change', handler)
     return () => window.removeEventListener('finpath-keypad-change', handler)
-  }, [])
-
-  useEffect(() => {
-    processSyncQueue().catch(() => { /* queue keeps items; next sync retries */ })
   }, [])
 
   useEffect(() => {
@@ -181,7 +174,7 @@ export function AppLayout() {
     const handleOffline = () => setOffline(true)
     const handleOnline = async () => {
       setOffline(false)
-      if (getQueue().length === 0) return
+      if (!session || getQueue(session.user.id).length === 0) return
       setSyncing(true)
       try {
         const count = await processSyncQueue()
@@ -201,7 +194,7 @@ export function AppLayout() {
       window.removeEventListener('offline', handleOffline)
       window.removeEventListener('online', handleOnline)
     }
-  }, [qc])
+  }, [qc, session])
 
   const closeTopSheet = useCallback((): boolean => {
     if (quickAddOpen && quickAddKeypadOpen) {
@@ -264,18 +257,7 @@ export function AppLayout() {
       <BottomNav
         onMoreClick={() => setMoreOpen(true)}
         moreActive={moreOpen}
-        onAddClick={() => {
-          const saved = localStorage.getItem(LAST_QUICK_ACTION_KEY)
-          const type = saved && QUICK_ACTION_TYPES.has(saved as QuickActionType) ? saved as QuickActionType : 'expense'
-          if (type === 'goal') { navigate('/goals'); return }
-          if (type === 'subscription') { navigate('/subscriptions'); return }
-          if (!isDesktop) {
-            const isCash = type === 'cash'
-            navigate(`/add-transaction?type=${isCash ? 'expense' : type}${isCash ? '&cash=true' : ''}`)
-          } else {
-            openQuickAction(type)
-          }
-        }}
+        onAddClick={() => isDesktop ? openQuickAction('expense') : navigate('/add-transaction?type=expense')}
         onLongPressAdd={() => setQuickActionsOpen(true)}
         hidden={keyboardVisible || pathname === '/add-transaction'}
       />
@@ -296,7 +278,6 @@ export function AppLayout() {
                 className="flex w-full items-center gap-2 rounded-2xl border border-border bg-secondary p-4 text-left transition-colors active:scale-[0.99] hover:bg-muted/30"
                 onClick={() => {
                   setQuickActionsOpen(false)
-                  localStorage.setItem(LAST_QUICK_ACTION_KEY, type)
                   if (to) { navigate(to); return }
                   if (!isDesktop) {
                     navigate(`/add-transaction?type=${cash ? 'expense' : type}${cash ? '&cash=true' : ''}`)
