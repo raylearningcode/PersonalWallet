@@ -1,4 +1,9 @@
-import { backupMetadata, guestBackup, restoreGuest } from '@/lib/recovery'
+import { SyncReview } from '@/components/SyncReview'
+import { WalletTools } from '@/components/WalletTools'
+import { travelWrites } from '@/lib/deviceLedger'
+import { parseCurrencyAmount } from '@/lib/numberInput'
+import { formatCurrency } from '@/lib/currency'
+import { guestBackup, restoreGuest } from '@/lib/recovery'
 import { unresolvedPostings } from '@/lib/activity'
 import { useEffect, useMemo, useRef, useState, type ElementType } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
@@ -8,10 +13,8 @@ import {
   useBudgetCategories, useAddBudgetCategory, useDeleteBudgetCategory, useRenameBudgetCategory,
   useRenameWallet, useUpdateWallet,
   useAuthSession, useSignIn, useSignUp, useSignOut,
-  useWallets, useAddWallet, useDeleteWallet,
+  useWallets, useAddWallet,
   useTransactions,
-  useInvestmentConfig,
-  useEstimationPlans,
 } from '@/lib/queries'
 import { PageHeader } from '@/components/shared/PageHeader'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -92,10 +95,7 @@ export function Settings() {
   const updateWallet = useUpdateWallet()
   const { data: wallets = [] } = useWallets()
   const { data: transactions = [] } = useTransactions()
-  const { data: investmentConfig } = useInvestmentConfig()
-  const { data: estimationPlans = [] } = useEstimationPlans()
   const addWallet = useAddWallet()
-  const deleteWallet = useDeleteWallet()
 
   const isDesktop = useIsDesktop()
   const [installPrompt, setInstallPrompt] = useState<Event & { prompt?: () => void } | null>(null)
@@ -154,6 +154,12 @@ export function Settings() {
   const [walletType, setWalletType] = useState<Wallet['type']>('cash')
   const [walletCashRole, setWalletCashRole] = useState<CashRole | ''>('')
   const [walletInitBalance, setWalletInitBalance] = useState('')
+  const [toolsOpen, setToolsOpen] = useState(false)
+  const [native, setNative] = useState('')
+  const [groupName, setGroupName] = useState('')
+  const [editGroup, setEditGroup] = useState('')
+  const [pairId, setPairId] = useState('')
+  const allowTravel = session === null || travelWrites
   const [showAddWallet, setShowAddWallet] = useState(false)
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null)
   const [editingCategoryName, setEditingCategoryName] = useState('')
@@ -229,7 +235,7 @@ export function Settings() {
     if (!online || queueCount === 0 || syncingOfflineQueue) return
     setSyncingOfflineQueue(true)
     try {
-      const count = await processSyncQueue()
+      const count = await processSyncQueue(true)
       setQueueCount(getQueue(session?.user.id ?? 'guest').length)
       if (count > 0) {
         queryClient.invalidateQueries()
@@ -484,17 +490,25 @@ export function Settings() {
   const handleAddWallet = async () => {
     const name = walletName.trim()
     if (!name) return
-    const initBalance = walletInitBalance ? parseNumberInput(walletInitBalance) : 0
+    const currency = native || money.baseCurrency
+    const initBalance = walletInitBalance ? parseCurrencyAmount(walletInitBalance,currency) : 0
+    if (initBalance == null || (walletType === 'cash' && currency === 'TWD' && !Number.isInteger(initBalance))) {
+      toast.error('Check the opening amount and currency')
+      return
+    }
     try {
       await addWallet.mutateAsync({
         name,
         type: walletType,
         balance: initBalance,
         monthly_limit: parseNumberInput(walletMonthlyLimit) || 0,
-        currency: baseCurrency,
+        currency,
+        ...(allowTravel && groupName && { group_name:groupName }),
         cash_role: walletType === 'cash' && walletCashRole ? walletCashRole : null,
       })
       setWalletName('')
+      setNative('')
+      setGroupName('')
       setWalletType('cash')
       setWalletCashRole('')
       setWalletInitBalance('')
@@ -505,8 +519,16 @@ export function Settings() {
     }
   }
 
-  const handleDeleteWallet = (id: string, name: string) => {
-    setConfirmDelete({ kind: 'wallet', id, name })
+  const handleDeleteWallet = (id: string) => {
+    const wallet = wallets.find(w => w.id === id)
+    if (allowTravel && wallet) {
+      updateWallet.mutate({ id, archived: !wallet.archived }, {
+        onSuccess: () => toast.success(wallet.archived ? 'Wallet restored' : 'Wallet archived'),
+        onError: () => toast.error('Wallet unchanged'),
+      })
+      return
+    }
+    toast.error('Wallet removal requires archive support. Your wallet is unchanged.')
   }
 
   const handleSaveWalletRename = async () => {
@@ -516,8 +538,10 @@ export function Settings() {
     const wallet = wallets.find(w => w.id === editingWalletId)
     const limit = parseNumberInput(editingWalletLimit) || 0
     try {
-      if (wallet?.type === 'cash') {
-        await updateWallet.mutateAsync({ id: editingWalletId, name: trimmed, cash_role: editingWalletCashRole || null, monthly_limit: limit })
+      if (wallet?.type === 'cash' || allowTravel) {
+        await updateWallet.mutateAsync({ id: editingWalletId, name: trimmed, cash_role: editingWalletCashRole || null,
+          default_change_wallet_id: editingWalletCashRole === 'notes' ? pairId || null : null,
+          ...(allowTravel && { group_name: editGroup || null }), monthly_limit: limit })
       } else {
         await renameWallet.mutateAsync({ id: editingWalletId, name: trimmed, monthly_limit: limit })
       }
@@ -545,37 +569,19 @@ export function Settings() {
           },
         },
       })
-    } else {
-      const w = wallets.find(x => x.id === confirmDelete.id)
-      deleteWallet.mutate(confirmDelete.id)
-      toast.success('Wallet removed', {
-        action: {
-          label: 'Undo',
-          onClick: async () => {
-            if (!w) return
-            try {
-              await addWallet.mutateAsync({ name: w.name, type: w.type, currency: w.currency, balance: w.balance, cash_role: w.cash_role ?? null, monthly_limit: w.monthly_limit ?? 0 })
-              toast.success('Wallet restored')
-            } catch { toast.error('Failed to restore wallet') }
-          },
-        },
-      })
     }
     setConfirmDelete(null)
   }
 
-  const buildBackup = () => session ? ({
-    ...backupMetadata(session.user.id),
-    settings,
-    wallets,
-    budget_categories: categories,
-    investment_config: investmentConfig,
-    estimation_plans: estimationPlans,
-    transactions,
-  }) : guestBackup()
-
-  const handleExportBackup = () => {
-    const text = JSON.stringify(buildBackup(), null, 2)
+  const handleExportBackup = async () => {
+    let text: string
+    try {
+      const data = session ? await (await import('@/lib/cloudBackup')).exportAccount(session.user.id) : guestBackup()
+      text = JSON.stringify(data, (key,value) => /^(?:access_token|refresh_token|api_key|password|secret)$/i.test(key) ? undefined : value, 2)
+    } catch {
+      toast.error('Could not verify the full backup. Reconnect and try again.')
+      return
+    }
     setBackupText(text)
     const blob = new Blob([text], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
@@ -616,13 +622,13 @@ export function Settings() {
   }
 
   const handleImportBackup = async () => {
-    if (session) return toast.error('Account restore needs a verified cloud migration. Your data has not changed.')
     try {
-      restoreGuest(backupPreview?.parsed)
+      if (session) await (await import('@/lib/cloudBackup')).restoreAccount(session.user.id, backupPreview?.parsed)
+      else restoreGuest(backupPreview?.parsed)
       setBackupPreview(null)
       setBackupText('')
       await queryClient.invalidateQueries()
-      toast.success('Guest backup restored')
+      toast.success('Backup restored')
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Review your backup before importing')
     }
@@ -883,6 +889,16 @@ export function Settings() {
       {/* Wallets tab */}
       {effectiveTab === 'wallets' && (
         <>
+        <div className="mb-3 grid gap-2">
+          {Array.from(new Set(wallets.filter(w=>w.type==='cash' && w.cash_role!=='digital_cash').map(w=>w.currency))).map(currency=>{
+            const total = wallets.filter(w=>w.type==='cash' && w.cash_role!=='digital_cash' && w.currency===currency)
+              .reduce((sum,w)=>sum+(walletBalances.get(w.id) ?? 0),0)
+            return <p key={currency} className="font-bold">Cash · {currency} {total.toLocaleString()}</p>
+          })}
+          <Button variant="secondary" aria-expanded={toolsOpen} onClick={()=>setToolsOpen(!toolsOpen)}>Rates, exchange and wallet count</Button>
+          {toolsOpen && <WalletTools owner={session?.user.id ?? 'guest'} wallets={wallets} balances={walletBalances}
+            rows={transactions} enabled={allowTravel && !unresolved}/>}
+        </div>
         {/* Cash setup guide — shown when no cash wallets have a role yet */}
         {wallets.length > 0 && !wallets.some(w => w.type === 'cash' && w.cash_role) && (
           <div className="mb-2 rounded-2xl border border-primary/20 bg-primary/5 p-4">
@@ -893,7 +909,7 @@ export function Settings() {
               {[
                 { step: '1', title: 'Main cash wallet', desc: 'Your physical wallet — stores NT$100+ bills. Set role to "Notes / Wallet".', done: wallets.some(w => w.type === 'cash' && w.cash_role === 'notes') },
                 { step: '2', title: 'Coin pouch', desc: 'Your coin pouch — receives change under NT$100. Set role to "Coins / Pouch".', done: wallets.some(w => w.type === 'cash' && w.cash_role === 'coins') },
-                { step: '3', title: 'Record a cash payment', desc: 'Enable "Paid with cash" in Quick Add and enter the bill you gave.', done: false },
+                { step: '3', title: 'Record a cash payment', desc: 'Edit the notes wallet, choose its coin pouch, then enter cash given when paying.', done: false },
               ].map(({ step, title, desc, done }) => (
                 <div key={step} className={`flex items-start gap-3 rounded-xl px-3 py-2.5 ${done ? 'bg-primary/10' : 'bg-secondary/60'}`}>
                   <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-extrabold ${done ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
@@ -946,6 +962,14 @@ export function Settings() {
                 <p className="text-sm font-extrabold text-foreground">New wallet</p>
                 <button onClick={() => setShowAddWallet(false)} className="text-xs text-muted-foreground hover:text-foreground">Cancel</button>
               </div>
+              {allowTravel && <div className="grid gap-2 sm:grid-cols-2">
+                <select className="min-h-11 rounded-xl bg-background px-3" aria-label="Wallet group" value={groupName} onChange={e=>{
+                  setGroupName(e.target.value); setNative(e.target.value==='Indonesia'?'IDR':e.target.value==='Taiwan'?'TWD':''); setWalletInitBalance('')
+                }}><option value="">Ungrouped</option><option>Taiwan</option><option>Indonesia</option></select>
+                <select className="min-h-11 rounded-xl bg-background px-3" aria-label="Wallet currency" value={native || money.baseCurrency} onChange={e=>{setNative(e.target.value);setWalletInitBalance('')}}>
+                  {CURRENCIES.map(c=><option key={c}>{c}</option>)}
+                </select>
+              </div>}
               <div>
                 <p className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">Wallet type</p>
                 <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
@@ -1008,8 +1032,8 @@ export function Settings() {
                 <div onKeyDown={event => event.key === 'Enter' && handleAddWallet()}>
                   <MoneyField
                     value={walletInitBalance}
-                    onChange={v => setWalletInitBalance(formatNumberInput(v))}
-                    currency={money.displayCurrency}
+                    onChange={setWalletInitBalance}
+                    currency={native || money.baseCurrency}
                     ariaLabel="Initial balance (optional)"
                     className="bg-background sm:w-32"
                     placeholder="Balance (opt.)"
@@ -1067,6 +1091,13 @@ export function Settings() {
                                 <X className="h-4 w-4" />
                               </button>
                             </div>
+                            {allowTravel && <select className="min-h-11 rounded-xl bg-background px-3" aria-label="Edit wallet group" value={editGroup} onChange={e=>setEditGroup(e.target.value)}>
+                              <option value="">Ungrouped</option><option>Taiwan</option><option>Indonesia</option>
+                            </select>}
+                            {editingWalletCashRole === 'notes' && <select aria-label="Coin pouch" className="min-h-11 rounded-xl bg-background px-3" value={pairId} onChange={e=>setPairId(e.target.value)}>
+                              <option value="">Keep change here</option>
+                              {wallets.filter(w=>w.id!==wallet.id && !w.archived && w.type==='cash' && w.cash_role==='coins' && w.currency===wallet.currency && w.user_id===wallet.user_id).map(w=><option key={w.id} value={w.id}>{w.name}</option>)}
+                            </select>}
                             {wallet.type === 'cash' && (
                               <div className="flex flex-wrap items-center gap-1.5 pb-1">
                                 <span className="text-xs font-bold text-muted-foreground">Cash role:</span>
@@ -1086,7 +1117,7 @@ export function Settings() {
                         ) : (
                           <>
                             <span className="min-w-0 flex-1 truncate font-bold text-foreground">
-                              {wallet.name}
+                              {wallet.name} {wallet.archived && '(archived)'}
                               {wallet.cash_role && (
                                 <span className="ml-2 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-bold text-primary">
                                   {wallet.cash_role === 'notes' ? 'Notes' : wallet.cash_role === 'coins' ? 'Coins' : wallet.cash_role === 'mixed' ? 'Mixed' : 'Digital'}
@@ -1098,18 +1129,18 @@ export function Settings() {
                                 </span>
                               )}
                             </span>
-                            <span className="shrink-0 font-extrabold text-foreground">{money.formatDisplay(walletBalances.get(wallet.id) ?? 0)}</span>
+                            <span className="shrink-0 font-extrabold text-foreground">{wallet.currency === money.baseCurrency ? money.formatBase(walletBalances.get(wallet.id) ?? 0) : formatCurrency(walletBalances.get(wallet.id) ?? 0,wallet.currency)}</span>
                             <button
                               aria-label={`Rename ${wallet.name} wallet`}
                               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border text-muted-foreground transition-colors hover:text-primary"
-                              onClick={() => { setEditingWalletId(wallet.id); setEditingWalletName(wallet.name); setEditingWalletCashRole(wallet.cash_role ?? ''); setEditingWalletLimit(String(wallet.monthly_limit ?? '')) }}
+                              onClick={() => { setPairId(wallet.default_change_wallet_id ?? ''); setEditGroup(wallet.group_name ?? ''); setEditingWalletId(wallet.id); setEditingWalletName(wallet.name); setEditingWalletCashRole(wallet.cash_role ?? ''); setEditingWalletLimit(String(wallet.monthly_limit ?? '')) }}
                             >
                               <Pencil className="h-3.5 w-3.5" />
                             </button>
                             <button
-                              aria-label={`Delete ${wallet.name} wallet`}
+                              aria-label={`${wallet.archived ? 'Restore' : 'Archive'} ${wallet.name} wallet`}
                               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border text-muted-foreground transition-colors hover:text-destructive"
-                              onClick={() => handleDeleteWallet(wallet.id, wallet.name)}
+                              onClick={() => handleDeleteWallet(wallet.id)}
                             >
                               <X className="h-4 w-4" />
                             </button>
@@ -1385,6 +1416,14 @@ export function Settings() {
       {/* Backup & Export tab */}
       {effectiveTab === 'backup' && (
         <>
+        {session && travelWrites && <>
+          <SyncReview owner={session.user.id}/>
+          <Button variant="secondary" onClick={()=>{
+            const parsed = guestBackup()
+            setBackupPreview({ wallets:parsed.wallets.length, categories:parsed.budget_categories.length,
+              transactions:parsed.transactions.length, rules:parsed.recurring_rules.length, parsed })
+          }}>Preview guest import</Button>
+        </>}
         <Card className="mb-2">
           <CardHeader>
             <CardTitle className="text-xl">Data Safety</CardTitle>

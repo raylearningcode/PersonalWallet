@@ -1,6 +1,7 @@
 export interface Transaction {
   adjustment_delta?: number | null
   count_id?: string | null
+  count_snapshot?: { before:number; beforeCoins:number; counted:number; countedCoins:number }
   revision?: number
   rate_idr_per_twd?: string | null
   destination_amount?: number | null

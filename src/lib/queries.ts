@@ -1,3 +1,4 @@
+import { commitDeviceGroup, deviceSnapshot, overlay, travelReads, travelWrites } from './deviceLedger'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { supabase } from './supabase'
 import {
@@ -29,7 +30,6 @@ import {
   localGetGoals, localAddGoal, localUpdateGoal, localDeleteGoal,
   localGetHoldings, localAddHolding, localUpdateHolding, localDeleteHolding,
   localGetDividends, localAddDividend, localDeleteDividend,
-  clearGuestData, getGuestDataForMigration,
 } from './localStore'
 
 const accountQueryKeys = [
@@ -63,60 +63,6 @@ function invalidateAccountQueries(qc: ReturnType<typeof useQueryClient>) {
   accountQueryKeys.forEach(queryKey => qc.invalidateQueries({ queryKey }))
 }
 
-export async function migrateGuestDataToAccount(userId: string): Promise<number> {
-  const guestData = getGuestDataForMigration()
-  const { transactions, wallets, categories, rules, plans, goals, investment, holdings, dividends } = guestData
-  const strip = <T extends { user_id?: string | null; created_at?: string }>(
-    items: T[]
-  ): (Omit<T, 'user_id'> & { user_id: string })[] =>
-    items.map(({ user_id: _uid, ...rest }) => ({ ...rest, user_id: userId } as Omit<T, 'user_id'> & { user_id: string }))
-
-  // Backup guest data before migration so it can be recovered if something goes wrong
-  localStorage.setItem('finpath_guest_backup_before_migration', JSON.stringify(guestData))
-
-  // Check every insert for errors — only clear guest data after all succeed
-  if (wallets.length) {
-    const { error } = await supabase.from('wallets').insert(strip(wallets))
-    if (error) throw error
-  }
-  if (categories.length) {
-    const { error } = await supabase.from('budget_categories').insert(strip(categories))
-    if (error) throw error
-  }
-  if (rules.length) {
-    const { error } = await supabase.from('recurring_rules').insert(strip(rules))
-    if (error) throw error
-  }
-  if (transactions.length) {
-    const { error } = await supabase.from('transactions').insert(strip(transactions))
-    if (error) throw error
-  }
-  if (plans.length) {
-    const { error } = await supabase.from('estimation_plans').insert(strip(plans))
-    if (error) throw error
-  }
-  if (goals.length) {
-    const { error } = await supabase.from('goals').insert(strip(goals))
-    if (error) throw error
-  }
-  if (investment) {
-    const { user_id: _uid, id: _id, created_at: _ca, ...inv } = investment
-    const { error } = await supabase.from('investment_config').insert({ ...inv, user_id: userId })
-    if (error) throw error
-  }
-  if (holdings.length) {
-    const { error } = await supabase.from('holdings').insert(strip(holdings))
-    if (error) throw error
-  }
-  if (dividends.length) {
-    const { error } = await supabase.from('dividend_logs').insert(strip(dividends))
-    if (error) throw error
-  }
-
-  clearGuestData()
-  return wallets.length + categories.length + rules.length + transactions.length + plans.length + goals.length + (investment ? 1 : 0) + holdings.length + dividends.length
-}
-
 export function useTransactions(filter = 'all') {
   return useQuery({
     queryKey: ['transactions', filter],
@@ -147,6 +93,7 @@ export function useTransactions(filter = 'all') {
             byId.set(id, { ...byId.get(id), ...op.data, id, user_id: userId } as Transaction)
         }
         rows = Array.from(byId.values())
+        if (travelReads) rows = overlay(rows, await deviceSnapshot(userId))
       }
       if (filter === 'needs_review') rows = rows.filter(t => t.needs_review)
       else if (filter !== 'all') rows = rows.filter(t => t.type === filter)
@@ -162,7 +109,13 @@ export function useSaveGroup() {
     mutationFn: async (edit: GroupEdit) => {
       const owner = await getCurrentUserId()
       if (!owner) return commitGuestGroup(edit)
-      throw Error('Cloud group writes are disabled pending migration')
+      if (!travelWrites) throw Error('Cloud group writes are disabled pending migration')
+      if (getQueue(owner).some(op => op.table === 'transactions')) throw Error('Review pending changes before switching writers')
+      const baseline = cacheGet<Transaction[]>(`${owner}:transactions_all`)
+      if (!baseline) throw Error('Load the ledger once before working offline')
+      const saved = await commitDeviceGroup(owner, edit, baseline)
+      window.dispatchEvent(new Event('finpath-group-saved'))
+      return saved
     },
     onSuccess: () => qc.invalidateQueries({ queryKey: ['transactions'] }),
   })
@@ -392,6 +345,27 @@ export function useRunDueRecurringRules() {
         .eq('active', true)
         .lte('next_due_date', runDate)
       if (error) throw error
+
+      if (travelWrites) {
+        const settings = cacheGet<AppSettings>(`${userId}:app_settings`)
+        if (settings?.base_currency !== 'TWD') throw Error('Travel posting requires TWD reports')
+        const rate = localStorage.getItem('finpath_rate_idr:' + userId)
+        let count = 0
+        for (const rule of (rules ?? []) as RecurringRule[]) {
+          const dates = getDueRecurringOccurrences(rule, runDate)
+          for (const [index, due] of dates.entries()) {
+            const next = getNextRecurringState(rule, index + 1)
+            const { data, error } = await supabase.rpc('post_wallet_occurrence', {
+              p_rule:rule.id, p_due:due, p_next:next.next_due_date, p_active:next.active,
+              p_rate:rule.original_currency === 'IDR' ? rate : null,
+            })
+            if (error) throw error
+            if (data) count++
+          }
+        }
+        window.dispatchEvent(new Event('finpath-group-saved'))
+        return count
+      }
 
       const generatedTransactions: Array<Omit<Transaction, 'id' | 'created_at'>> = []
       const ruleUpdates: Array<Partial<RecurringRule> & { id: string }> = []

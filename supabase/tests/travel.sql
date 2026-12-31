@@ -40,4 +40,35 @@ set local test.owner='10000000-0000-0000-0000-000000000002';
 do $$ begin
   if exists(select from wallet_operations) or exists(select from wallet_postings) then raise exception 'owner isolation failed'; end if;
 end $$;
+set local test.owner='10000000-0000-0000-0000-000000000001';
+reset role;
+grant select, insert, update on public.recurring_rules to authenticated;
+set local role authenticated;
+do $$
+declare r uuid := gen_random_uuid();
+begin
+  insert into public.recurring_rules(id,user_id,description,amount,original_amount,original_currency,type,category,wallet_id,next_due_date)
+    values(r,auth.uid(),'Rent',500,500,'TWD','expense','Rent','20000000-0000-0000-0000-000000000001','2026-12-01');
+  if not post_wallet_occurrence(r,'2026-12-01','2027-01-01',true,null) then raise exception 'missing occurrence'; end if;
+  if post_wallet_occurrence(r,'2026-12-01','2027-01-01',true,null) then raise exception 'duplicate occurrence'; end if;
+  if (select installment_paid from recurring_rules where id=r)<>1 then raise exception 'double advancement'; end if;
+end $$;
+reset role;
+grant select,insert on public.wallets,public.transactions to authenticated;
+set local role authenticated;
+do $$
+declare
+  wallet uuid := gen_random_uuid();
+  backup jsonb := jsonb_build_object('app','FinPath','owner',auth.uid(),'version',2,
+    'wallets',jsonb_build_array(jsonb_build_object('name','Recovery','balance',10,'id',wallet,'created_at','2026-12-01T00:00:00.000Z')));
+begin
+  begin
+    perform public.restore_wallet_profile(auth.uid(),backup || jsonb_build_object('transactions',
+      jsonb_build_array(jsonb_build_object('id',gen_random_uuid(),'wallet_id','20000000-0000-0000-0000-000000000002'))));
+    raise exception 'foreign import accepted';
+  exception when check_violation then null; end;
+  if exists(select from public.wallets where id=wallet) then raise exception 'partial import'; end if;
+  if public.restore_wallet_profile(auth.uid(),backup)<>1 then raise exception 'restore failed'; end if;
+  if public.restore_wallet_profile(auth.uid(),backup)<>0 then raise exception 'non-idempotent restore'; end if;
+end $$;
 rollback;

@@ -1,3 +1,4 @@
+import { idrToTwd } from './exchange'
 import type { AppSettings, BudgetCategory, DividendLog, EstimationPlan, Goal, Holding, InvestmentConfig, RecurringRule, Transaction, Wallet } from '@/types'
 import { getDueRecurringOccurrences, getNextRecurringState } from './recurring'
 import { todayLocal } from './utils'
@@ -10,6 +11,8 @@ function recoverGuest() {
   const raw = localStorage.getItem(journal)
   if (!raw) return
   const entries = Object.entries(JSON.parse(raw) as Record<string, string | null>)
+  if (entries.some(([k]) => !k.startsWith(PFX) && !k.startsWith('guest:finpath_') && k !== 'finpath_rate_idr:guest'))
+    throw Error('Invalid recovery journal')
   for (const [key] of entries) localStorage.removeItem(key)
   for (const [key, value] of entries) if (value !== null) localStorage.setItem(key, value)
   localStorage.removeItem(journal)
@@ -154,19 +157,27 @@ export function localDeleteRule(id: string): void {
 }
 
 export function localRunDueRules(today = todayLocal()): number {
-  const rules = localGetRules().filter(r => r.active && r.next_due_date <= today)
+  const rules = localGetRules()
   const existingTxs = localGetTransactions()
+  const activeRate = localStorage.getItem('finpath_rate_idr:guest')
+  const base = localGetSettings().base_currency
+  const nextRules = [...rules]
   let count = 0
   for (const rule of rules) {
+    if (!rule.active || rule.next_due_date > today) continue
+    const needsRate = base === 'TWD' && rule.original_currency === 'IDR'
+    const amount = needsRate ? idrToTwd(rule.original_amount, activeRate ?? '') : rule.amount
+    if (!amount) continue
     const occurrences = getDueRecurringOccurrences(rule, today)
     for (const dueDate of occurrences) {
       const alreadyExists = existingTxs.some(
         t => t.recurring_rule_id === rule.id && t.recurring_due_date === dueDate
       )
       if (!alreadyExists) {
-        localAddTransaction({
+        existingTxs.push({
+          id:newId(), user_id:null, created_at:nowIso(), rate_idr_per_twd:needsRate ? activeRate : null,
           description: rule.description,
-          amount: rule.amount,
+          amount,
           original_amount: rule.original_amount,
           original_currency: rule.original_currency,
           type: rule.type,
@@ -182,8 +193,11 @@ export function localRunDueRules(today = todayLocal()): number {
       }
     }
     if (occurrences.length > 0) {
-      localUpdateRule(rule.id, getNextRecurringState(rule, occurrences.length))
+      nextRules[rules.indexOf(rule)] = { ...rule, ...getNextRecurringState(rule, occurrences.length) }
     }
+  }
+  if (nextRules.some((rule,index) => rule !== rules[index])) {
+    installGuestSnapshot({ ...getGuestDataForMigration(), transactions:existingTxs, rules:nextRules }, {})
   }
   return count
 }
@@ -368,10 +382,16 @@ export function getGuestDataForMigration() {
 
 export type GroupEdit = { parent: Transaction; children: Transaction[]; previous?: Transaction[]; remove?: boolean }
 
+// Postgres jsonb does not preserve the original property order.
+function canonical(value: unknown) {
+  return JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item).sort(([a],[b]) => a.localeCompare(b))) : item)
+}
+
 export function replaceGroup(rows: Transaction[], edit: GroupEdit, owner: string | null) {
   const { parent, children, previous = [], remove } = edit
   const current = rows.filter(t => t.id === parent.id || (t.is_system_generated && t.linked_transaction_id === parent.id))
-  if (current.length !== previous.length || current.some(t => !previous.some(p => p.id === t.id && JSON.stringify(p) === JSON.stringify(t))))
+  if (current.length !== previous.length || current.some(t => !previous.some(p => p.id === t.id && canonical(p) === canonical(t))))
     throw Error('This purchase changed. Reload all related rows before saving.')
   const keep = rows.filter(t => !current.includes(t))
   const ids = new Set(keep.map(t => t.id))

@@ -1,3 +1,4 @@
+import { syncGroups } from './groupSync'
 import { supabase } from './supabase'
 import { getQueue, isNetworkError, removeFromQueue, storeOperation, type QueuedMutation } from './offlineCache'
 
@@ -20,7 +21,8 @@ async function send(item: QueuedMutation) {
   if (data?.length !== 1 || (expected && expected !== data[0].id)) throw { status: 409 }
 }
 
-async function replay(userId: string) {
+async function replay(userId: string, manual: boolean) {
+  await syncGroups(userId, manual)
   const blocked = new Set<string>()
   let confirmed = 0
   for (const item of getQueue(userId)) {
@@ -48,14 +50,14 @@ async function replay(userId: string) {
 
 const running = new Map<string, Promise<number>>()
 
-export async function processSyncQueue(): Promise<number> {
+export async function processSyncQueue(manual = false): Promise<number> {
   const id = await owner()
   if (!id) return 0
   const current = running.get(id)
   if (current) return current
   const job = navigator.locks
-    ? navigator.locks.request('finpath-sync:' + id, () => replay(id))
-    : replay(id)
+    ? navigator.locks.request('finpath-sync:' + id, () => replay(id, manual))
+    : replay(id, manual)
   running.set(id, job)
   try { return await job } finally { running.delete(id) }
 }

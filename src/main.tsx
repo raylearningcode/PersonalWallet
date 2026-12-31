@@ -35,13 +35,13 @@ async function boot() {
       const queryClient = createClient()
       queryClient.setQueryData(['auth_session'], session)
       root.render(
-      <React.StrictMode>
-        <QueryClientProvider key={owner} client={queryClient}>
-          <BrowserRouter>
-            <App />
-          </BrowserRouter>
-        </QueryClientProvider>
-      </React.StrictMode>,
+        <React.StrictMode>
+          <QueryClientProvider key={owner} client={queryClient}>
+            <BrowserRouter>
+              <App />
+            </BrowserRouter>
+          </QueryClientProvider>
+        </React.StrictMode>,
       )
     })
   } catch (err) {
