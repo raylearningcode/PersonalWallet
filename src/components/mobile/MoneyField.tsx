@@ -13,6 +13,7 @@ export function MoneyField(props: {
   onChange: (v: string) => void
   currency: string
   ariaLabel: string
+  autoFocus?: boolean
   placeholder?: string
   className?: string
   keypadDoneLabel?: string
@@ -34,7 +35,7 @@ export function MoneyField(props: {
       if (keypadOwner && keypadOwner !== myCloseFn.current) keypadOwner()
       keypadOwner = myCloseFn.current
       // Bring the field into view so the keypad never covers it.
-      setTimeout(() => fieldRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80)
+      setTimeout(() => fieldRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' }), 80)
     } else if (keypadOwner === myCloseFn.current) {
       keypadOwner = null
     }
@@ -45,11 +46,14 @@ export function MoneyField(props: {
 
   // Close keypad when AppLayout back handler fires; release ownership on unmount
   useEffect(() => {
-    const close = () => setOpen(false)
+    const close = myCloseFn.current
     window.addEventListener('finpath-close-keypad', close)
     return () => {
       window.removeEventListener('finpath-close-keypad', close)
-      if (keypadOwner === myCloseFn.current) keypadOwner = null
+      if (keypadOwner === close) {
+        keypadOwner = null
+        window.dispatchEvent(new CustomEvent('finpath-keypad-change', { detail: { active: false } }))
+      }
     }
   }, [])
 
@@ -70,6 +74,7 @@ export function MoneyField(props: {
     <div>
       <Input
         ref={fieldRef}
+        autoFocus={props.autoFocus}
         aria-label={ariaLabel}
         readOnly={!isDesktop}
         inputMode={isDesktop ? 'decimal' : undefined}
@@ -77,6 +82,12 @@ export function MoneyField(props: {
         placeholder={placeholder ?? '0'}
         value={value}
         onChange={e => onChange(e.target.value)}
+        onPaste={e => {
+          if (!isDesktop) {
+            e.preventDefault()
+            onChange(e.clipboardData.getData('text'))
+          }
+        }}
         data-keypad-trigger="amount"
         onClick={() => { if (!isDesktop) setOpen(true) }}
         onFocus={() => { if (!isDesktop) setOpen(true) }}

@@ -8,12 +8,13 @@
 import { parseNumberInput } from '@/lib/numberInput'
 import {
   validateSplitAmounts, validateWalletSplits,
-  buildSplitPortions, buildWalletSplits,
   planCashChange, buildChangeTransferPayloads,
 } from '@/lib/cashSave'
 import { hapticSuccess } from '@/lib/haptics'
 import { toast } from 'sonner'
-import type { RecurringRule, Transaction } from '@/types'
+import { allocateBase, idrToTwd } from './exchange'
+import { getCashPair, getFiftyCoinRouting, planMixedCash, type CashDraft } from './cashChange'
+import type { RecurringRule, Transaction, Wallet } from '@/types'
 
 export type TransactionEntryInput = Omit<Transaction, 'id' | 'created_at'>
 export type EntryType = 'income' | 'expense' | 'transfer'
@@ -48,7 +49,15 @@ export interface SaveEntryOptions {
   updateTransaction: (patch: { id: string } & Partial<Transaction>) => Promise<unknown>
   deleteTransaction: (id: string) => Promise<unknown>
   /** Called after a successful save (reset + close, or navigate back) */
-  onDone: () => void
+  onDone: (id: string) => void
+  owner?: string
+  wallets?: Wallet[]
+  rate?: string
+  baseCurrency?: string
+  previous?: Transaction[]
+  originalTender?: string
+  tender?: CashDraft
+  saveGroup?: (group: { parent: Transaction; children: Transaction[]; previous?: Transaction[] }) => Promise<Transaction>
   /** Edit mode: update this transaction instead of inserting a new one. */
   editId?: string
   /** Fields preserved through an edit (recurring linkage). */
@@ -64,189 +73,156 @@ export interface SaveEntryOptions {
   updateRule?: (patch: { id: string } & Partial<RecurringRule>) => Promise<unknown>
 }
 
-/** Validates, persists the transaction, routes cash change, shows the undo toast. Returns success. */
+/** Validate once and build the complete purchase before touching storage. */
 export async function saveTransactionEntry(o: SaveEntryOptions): Promise<boolean> {
-  const parsedAmount = parseNumberInput(o.amount)
-  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-    toast.error('Please enter a valid amount')
-    return false
+  const fail = (message: string) => { toast.error(message); return false }
+  const parse = (text: string) => parseNumberInput(text, o.inputCurrency)
+  const price = parse(o.amount)
+  const old = o.previous?.[0]
+  const samePrice = old && old.original_currency === o.inputCurrency && old.original_amount === price
+  const source = o.wallets?.find(w => w.id === o.walletId)
+  const pair = source && o.wallets ? getCashPair(source, o.wallets) : null
+  const cash = o.showCashAssistant && o.cashEnabled && o.type === 'expense' && !o.multiWalletEnabled
+  const mixed = cash && pair && o.inputCurrency === 'TWD'
+  const plan = mixed && o.tender ? planMixedCash(price, o.tender, getFiftyCoinRouting()) : null
+  const given = cash ? plan?.given ?? parse(o.cashTendered) : 0
+  const fee = o.type === 'transfer' && o.transferFeeEnabled ? parse(o.transferFeeAmount ?? '') : 0
+  const funding = o.multiWalletEnabled ? (o.walletSplits ?? []).map(w => w.wallet_id) : [o.walletId]
+  const category = o.type === 'transfer' ? 'Transfer' : o.splitEnabled ? 'Split' : o.category
+  if (!price) return fail('Please enter a valid amount')
+  if (!o.date) return fail('Please enter a date')
+  if (o.cannotSaveTransfer || (o.type === 'transfer' && (!o.transferWalletId || o.walletId === o.transferWalletId))) return fail('Select two different wallets for a transfer')
+  if (o.editId && o.type !== 'transfer' && !o.description.trim()) return fail('Please enter a merchant name')
+  if (!category || (o.splitEnabled && o.splitPortions?.some(p => !p.category))) return fail('Please select a category')
+  if (funding.some(id => !id)) return fail('Please select a wallet')
+  if (new Set(funding).size !== funding.length) return fail('Use each wallet only once')
+  if (o.type === 'transfer') funding.push(o.transferWalletId)
+  if (o.wallets && funding.some(id => !o.wallets?.some(w => w.id === id && !w.archived &&
+    (!w.user_id || w.user_id === o.owner) && w.currency === o.inputCurrency))) {
+    return fail('Choose active wallets in the same currency as the amount')
   }
-  if (o.cannotSaveTransfer) {
-    toast.error('Select two different wallets for a transfer')
-    return false
-  }
-  if (o.editId && o.type !== 'transfer' && !o.description.trim()) {
-    toast.error('Please enter a merchant name')
-    return false
-  }
-  const selectedCategory = o.type === 'income' ? (o.category || INCOME_CATEGORIES[0]) : o.category
-  if (o.type !== 'transfer' && !o.category) {
-    toast.error('Please select a category')
-    return false
-  }
-  if (o.type !== 'transfer' && !o.walletId) {
-    toast.error('Please select a wallet')
-    return false
-  }
+  if (source?.type === 'cash' && o.inputCurrency === 'TWD' && !Number.isInteger(price) && !samePrice) return fail('Enter whole TWD for cash')
+  if (mixed && !plan) return fail('Check bills, coins and change. Cash given must cover the price.')
+  if (cash && !given) return fail('Enter the cash amount given')
+  if (cash && given < price) return fail('Cash given must be at least the expense amount')
+  if (cash && o.inputCurrency === 'TWD' && !Number.isInteger(given)) return fail('Enter whole TWD for cash')
+  if (o.type === 'transfer' && o.transferFeeEnabled && !fee) return fail('Enter a valid transfer fee')
+  const splitError = o.splitEnabled && validateSplitAmounts(price, o.splitPortions ?? [], o.inputCurrency)
+  const walletError = o.multiWalletEnabled && validateWalletSplits(price, o.walletSplits ?? [], o.inputCurrency)
+  if (splitError || walletError) return fail(splitError || walletError || 'Check split amounts')
 
-  // Cash validation — only when the cash UI is actually shown (cash wallet):
-  // a cash-enabled state with a non-cash wallet has no switch to turn it
-  // off, so it must never block the save.
-  const parsedTendered = o.cashEnabled ? parseNumberInput(o.cashTendered) : 0
-  if (o.cashEnabled && o.showCashAssistant && Number.isFinite(parsedTendered) && parsedTendered > 0 && parsedTendered < parsedAmount) {
-    toast.error('Cash given must be at least the expense amount')
-    return false
+  const idr = o.inputCurrency === 'IDR' && o.baseCurrency === 'TWD'
+  const rate = old ? old.rate_idr_per_twd : o.rate
+  if (idr && !samePrice && !rate) return fail('Enter a fixed IDR rate before saving')
+  const convert = (n: number) => {
+    if (o.inputCurrency === o.baseCurrency) return n
+    if (idr) return rate ? idrToTwd(n, rate) ?? NaN : NaN
+    if (old && old.original_currency === o.inputCurrency) return Math.round(n * old.amount * 100 / old.original_amount) / 100
+    return o.toBase(n, o.inputCurrency)
   }
-
-  // Hard validation: split portions must sum to the total; cash mode requires a tendered amount
-  const splitError = o.splitEnabled ? validateSplitAmounts(parsedAmount, o.splitPortions ?? [], o.inputCurrency) : null
-  if (splitError) { toast.error(splitError); return false }
-  const walletSplitError = o.multiWalletEnabled ? validateWalletSplits(parsedAmount, o.walletSplits ?? [], o.inputCurrency) : null
-  if (walletSplitError) { toast.error(walletSplitError); return false }
-  if (o.cashEnabled && o.showCashAssistant && (!Number.isFinite(parseNumberInput(o.cashTendered)) || parseNumberInput(o.cashTendered) <= 0)) {
-    toast.error('Enter the cash amount given'); return false
+  const base = samePrice ? old.amount : convert(price)
+  if (!Number.isFinite(base) || base < 0) return fail('Check the reporting rate')
+  const travel = o.owner === 'guest' || import.meta.env.VITE_TRAVEL_WRITES === 'true'
+  const description = o.description.trim() || (o.type === 'transfer' ? 'Transfer' : `${category} ${o.type}`)
+  const parts = o.splitPortions ?? []
+  const splits = o.walletSplits ?? []
+  const allocate = (rows: { id: string; amount: string }[]) => {
+    const native = rows.map(r => ({ id: r.id, amount: parse(r.amount) }))
+    const amounts = o.baseCurrency === o.inputCurrency ? native.map(r => r.amount) : allocateBase(base, native)
+    return amounts.map((amount, i) => ({ amount, ...(travel && { original_amount: native[i].amount }) }))
   }
-
-  const safeDescription = o.description.trim() ||
-    (o.type === 'transfer' ? 'Transfer' :
-     o.type === 'income' ? `${selectedCategory || 'Income'} income` :
-     `${selectedCategory || 'Expense'} expense`)
-
-  const baseAmount = o.toBase(parsedAmount, o.inputCurrency)
-  const baseTendered = o.cashEnabled ? o.toBase(parsedTendered, o.inputCurrency) : 0
-  const baseChange = Math.max(0, baseTendered - baseAmount)
-
-  const computedSplitPortions = o.splitEnabled
-    ? buildSplitPortions(o.splitPortions ?? [], o.inputCurrency, o.toBase)
-    : null
-  const computedWalletSplits = o.multiWalletEnabled
-    ? buildWalletSplits(o.walletSplits ?? [], o.inputCurrency, o.toBase)
-    : null
-
+  const portions = o.splitEnabled ? allocate(parts.map(p => ({ id: p.category, amount: p.amount }))).map((p, i) => ({ ...p, category: parts[i].category })) : null
+  let allocations = o.multiWalletEnabled ? allocate(splits.map(s => ({ id: s.wallet_id, amount: s.amount }))).map((s, i) => ({ ...s, wallet_id: splits[i].wallet_id })) : null
+  let payer = o.walletId
+  let routed = 0
+  let destination = ''
+  if (plan && pair) {
+    if (plan.billsDelta < 0 && plan.coinsDelta < 0) {
+      const cashSplits = [{ id: payer, amount: String(-plan.billsDelta) }, { id: pair.id, amount: String(-plan.coinsDelta) }]
+      allocations = allocate(cashSplits).map((s, i) => ({ ...s, wallet_id: cashSplits[i].id }))
+    } else {
+      if (plan.coinsDelta < 0) payer = pair.id
+      destination = payer === pair.id ? o.walletId : pair.id
+      routed = Math.max(0, plan.coinsDelta, plan.billsDelta)
+    }
+  }
+  const previousFee = o.previous?.find(t => t.is_system_generated && t.category === 'Transfer Fee')
+  const sameTender = samePrice && o.originalTender === o.cashTendered && !plan && cash
+  const tendered = sameTender ? old.cash_tendered : cash ? convert(given) : null
+  if (tendered != null && !Number.isFinite(tendered)) return fail('Check the cash conversion')
   const payload: TransactionEntryInput = {
-    description: safeDescription,
-    amount: baseAmount,
-    original_amount: parsedAmount,
-    original_currency: o.inputCurrency,
-    type: o.type,
-    category: o.type === 'transfer' ? 'Transfer'
-      : (computedSplitPortions ? 'Split' : (selectedCategory || 'Other')),
-    wallet_id: computedWalletSplits ? null : (o.walletId || null),
+    description, amount: base, original_amount: price, original_currency: o.inputCurrency,
+    type: o.type, category, wallet_id: allocations ? null : payer,
     transfer_wallet_id: o.type === 'transfer' ? o.transferWalletId : null,
     recurring_rule_id: o.editPreserve?.recurring_rule_id ?? null,
     recurring_due_date: o.editPreserve?.recurring_due_date ?? null,
-    date: o.date,
-    needs_review: false,
-    cash_tendered: o.cashEnabled && baseTendered > 0 ? baseTendered : null,
-    split_portions: computedSplitPortions,
-    wallet_splits: computedWalletSplits,
+    date: o.date, needs_review: false, cash_tendered: tendered ?? null,
+    split_portions: portions, wallet_splits: allocations,
+    ...(travel && { rate_idr_per_twd: idr ? rate ?? null : null, cash_receipt: plan?.receipt ?? null }),
   }
 
+  const parentId = o.editId ?? crypto.randomUUID()
+  const children: TransactionEntryInput[] = []
+  if (routed || (!o.wallets && cash && given > price)) {
+    children.push(...buildChangeTransferPayloads({
+      savedTxId: parentId, safeDescription: description, walletId: payer,
+      changeBillsWalletId: plan ? '' : o.changeBillsWalletId,
+      changeCoinsWalletId: plan ? destination : o.changeCoinsWalletId,
+      plan: plan ? { isTWD: true, bills: 0, coins: routed, change: routed } : planCashChange(price, given, o.inputCurrency),
+      date: o.date, inputCurrency: o.inputCurrency, toBase: convert,
+    }) as TransactionEntryInput[])
+  }
+  if (fee) {
+    const feeBase = previousFee?.original_amount === fee && previousFee.original_currency === o.inputCurrency ? previousFee.amount : convert(fee)
+    if (!Number.isFinite(feeBase)) return fail('Check the fee conversion')
+    children.push({
+      ...payload, description: `Transfer fee${description !== 'Transfer' ? ' — ' + description : ''}`,
+      amount: feeBase, original_amount: fee, type: 'expense', category: 'Transfer Fee',
+      transfer_wallet_id: null, recurring_rule_id: null, recurring_due_date: null,
+      is_system_generated: true, linked_transaction_id: parentId,
+    })
+  }
+  if (old?.is_system_generated) return fail('Edit the original transaction instead')
+  if (old?.linked_transaction_id && !o.previous?.some(t => t.id === old.linked_transaction_id)) return fail('Review missing linked transactions before editing')
+  if (!o.saveGroup && o.owner && (children.length || (o.previous?.length ?? 0) > 1)) return fail('Linked payments require group saving. Your draft is still here.')
   try {
-    let savedTxId: string | undefined
-
-    if (o.editId) {
-      // Edit mode: drop the previous system-generated rows, then update in place.
-      if (o.editCleanup) {
-        const { prevLinkedId, linkedTxIds, feeTxIds } = o.editCleanup
-        if (prevLinkedId && !linkedTxIds.includes(prevLinkedId)) {
-          await o.deleteTransaction(prevLinkedId)
-        }
-        for (const id of linkedTxIds) await o.deleteTransaction(id)
-        for (const id of feeTxIds) await o.deleteTransaction(id)
-      }
-      await o.updateTransaction({ id: o.editId, ...payload })
-      savedTxId = o.editId
-      // Propagate the edit to the recurring rule so future payments match
-      if (o.editRuleId && o.updateRule) {
-        try {
-          await o.updateRule({
-            id: o.editRuleId,
-            description: safeDescription,
-            category: o.type === 'transfer' ? 'Transfer' : (selectedCategory || 'Other'),
-            amount: baseAmount,
-            original_amount: parsedAmount,
-            original_currency: o.inputCurrency,
-          })
-        } catch { /* rule update failure is non-fatal — the payment is saved */ }
-      }
+    let savedId = parentId
+    if (o.saveGroup) {
+      const linked = children.map(c => ({ ...c, id: o.previous?.find(t => t.is_system_generated && t.type === c.type)?.id ?? crypto.randomUUID() }))
+      const parent = { ...old, ...payload, id: parentId, linked_transaction_id: linked.find(t => t.type === 'transfer')?.id ?? null }
+      await o.saveGroup({ parent, children: linked, previous: o.previous })
     } else {
-      const savedTx = await o.addTransaction(payload)
-      savedTxId = savedTx?.id
-    }
-
-    // Create cash-change transfer(s)
-    const changeTxIds: string[] = []
-    if (o.cashEnabled && baseChange > 0 && savedTxId) {
-      const plan = planCashChange(parsedAmount, parsedTendered, o.inputCurrency)
-      const changePayloads = buildChangeTransferPayloads({
-        savedTxId, safeDescription, walletId: o.walletId,
-        changeBillsWalletId: o.changeBillsWalletId, changeCoinsWalletId: o.changeCoinsWalletId,
-        plan, date: o.date, inputCurrency: o.inputCurrency,
-        toBase: o.toBase,
-      })
-      for (const p of changePayloads) {
-        try {
-          const created = await o.addTransaction(p as TransactionEntryInput)
-          if (created?.id) changeTxIds.push(created.id)
-        } catch (err) {
-          console.error('Failed to create change transfer:', err)
-          toast.error('Failed to route change')
+      if (o.editId) {
+        await o.updateTransaction({ id: o.editId, ...payload })
+        const cleanup = o.editCleanup
+        if (cleanup) {
+          const ids = new Set([cleanup.prevLinkedId, ...cleanup.linkedTxIds, ...cleanup.feeTxIds])
+          for (const id of ids) if (id && id !== o.editId) await o.deleteTransaction(id)
         }
+      } else {
+        const saved = await o.addTransaction(payload)
+        if (!saved?.id) return fail('Payment was not confirmed. Check your history before retrying.')
+        savedId = saved.id
       }
-      if (changeTxIds.length > 0) {
-        try { await o.updateTransaction({ id: savedTxId, linked_transaction_id: changeTxIds[0] }) }
-        catch { /* link failure is non-fatal */ }
+      for (const child of children) {
+        const saved = await o.addTransaction({ ...child, linked_transaction_id: savedId })
+        if (child.type === 'transfer' && saved?.id) await o.updateTransaction({ id: savedId, linked_transaction_id: saved.id })
       }
     }
-
-    // Create or recreate the transfer fee row.
-    if (savedTxId && o.type === 'transfer' && o.transferFeeEnabled && parseNumberInput(o.transferFeeAmount ?? '') > 0) {
-      const parsedFee = parseNumberInput(o.transferFeeAmount!)
-      await o.addTransaction({
-        description: `Transfer fee${safeDescription !== 'Transfer' ? ` — ${safeDescription}` : ''}`,
-        amount: o.toBase(parsedFee, o.inputCurrency),
-        original_amount: parsedFee,
-        original_currency: o.inputCurrency,
-        type: 'expense',
-        category: 'Transfer Fee',
-        wallet_id: o.walletId || null,
-        transfer_wallet_id: null,
-        recurring_rule_id: null,
-        recurring_due_date: null,
-        date: o.date,
-        needs_review: false,
-        is_system_generated: true,
-        linked_transaction_id: savedTxId,
-        cash_tendered: null,
-      })
+    if (o.editRuleId && o.updateRule) {
+      try {
+        await o.updateRule({ id: o.editRuleId, description, category, amount: base, original_amount: price, original_currency: o.inputCurrency })
+      } catch { toast.error('Payment saved. The recurring rule could not be updated.') }
     }
-
-    if (o.walletId) localStorage.setItem(LAST_WALLET_KEY, o.walletId)
-    if (selectedCategory) localStorage.setItem(LAST_CATEGORY_KEY, selectedCategory)
-
+    try {
+      if (o.walletId) localStorage.setItem(`${LAST_WALLET_KEY}:${o.owner ?? 'guest'}`, o.walletId)
+      if (idr && !old && rate) localStorage.setItem(`finpath_rate_idr:${o.owner ?? 'guest'}`, rate)
+    } catch { toast.error('Payment saved. Preferences could not be stored.') }
     hapticSuccess()
-    if (o.editId) {
-      toast.success('Transaction updated')
-    } else if (o.cashEnabled && changeTxIds.length > 0 && savedTxId) {
-      const allIds = [savedTxId, ...changeTxIds]
-      toast.success('Cash payment saved · change routed', {
-        duration: 8000,
-        action: {
-          label: 'Undo',
-          onClick: async () => {
-            for (const id of allIds) await o.deleteTransaction(id)
-            toast.success('Cash payment undone')
-          },
-        },
-      })
-    } else {
-      toast.success('Transaction added')
-    }
-    o.onDone()
+    toast.success(o.editId ? 'Transaction updated' : routed ? 'Cash payment saved · change routed' : 'Transaction added')
+    o.onDone(savedId)
     return true
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : 'Failed to save transaction')
-    return false
+    return fail(err instanceof Error ? err.message : 'Could not save. Check storage and try again.')
   }
 }

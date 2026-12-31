@@ -1,6 +1,6 @@
 import { useRef } from 'react'
 import { Check, Delete } from 'lucide-react'
-import { formatNumberInput, parseNumberInput } from '@/lib/numberInput'
+import { formatNumberInput, parseCurrencyAmount, parseNumberInput } from '@/lib/numberInput'
 import { hapticLight, hapticMedium } from '@/lib/haptics'
 
 interface MoneyKeypadProps {
@@ -17,8 +17,16 @@ interface MoneyKeypadProps {
 
 const COMPACT_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '00', '0'] as const
 
-function appendKey(value: string, key: string, allowDecimal: boolean) {
-  const raw = value.replace(/[^\d.]/g, '')
+function keypadValue(value: string, currency: string) {
+  if (!value) return ''
+  const amount = parseCurrencyAmount(value, currency)
+  if (amount == null) return null
+  return currency === 'IDR' ? String(amount) : value.trim().replace(/,/g, '')
+}
+
+function appendKey(value: string, key: string, allowDecimal: boolean, currency: string) {
+  const raw = keypadValue(value, currency)
+  if (raw == null) return value
   if (key === '.' && (!allowDecimal || raw.includes('.'))) return value
   if (key === '00' && !raw) return ''
   return formatNumberInput(`${raw}${key}`)
@@ -47,8 +55,8 @@ export function MoneyKeypad({
 
   const backspace = () => {
     hapticMedium()
-    const raw = value.replace(/[^\d.]/g, '')
-    onChange(formatNumberInput(raw.slice(0, -1)))
+    const raw = keypadValue(value, currency)
+    onChange(raw == null ? value.slice(0, -1) : formatNumberInput(raw.slice(0, -1)))
   }
 
   const clear = () => onChange('')
@@ -88,7 +96,7 @@ export function MoneyKeypad({
               key={key}
               type="button"
               className="flex min-h-[52px] items-center justify-center rounded-2xl bg-[#3B3B3B] text-xl font-extrabold text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-transform active:scale-95"
-              onClick={() => { hapticLight(); onChange(appendKey(value, key, allowDecimal)) }}
+              onClick={() => { hapticLight(); onChange(appendKey(value, key, allowDecimal, currency)) }}
             >
               {key}
             </button>
@@ -130,7 +138,7 @@ export function MoneyKeypad({
             key={key}
             type="button"
             className="flex h-12 items-center justify-center rounded-2xl border border-border bg-background text-lg font-extrabold text-foreground transition-colors active:scale-[0.98] hover:border-primary/50"
-            onClick={() => onChange(appendKey(value, key, allowDecimal))}
+            onClick={() => onChange(appendKey(value, key, allowDecimal, currency))}
           >
             {key}
           </button>
@@ -148,7 +156,7 @@ export function MoneyKeypad({
           <button
             type="button"
             className="col-span-3 flex h-11 items-center justify-center rounded-2xl border border-border bg-background text-lg font-extrabold text-foreground transition-colors active:scale-[0.98] hover:border-primary/50"
-            onClick={() => onChange(appendKey(value, '.', allowDecimal))}
+            onClick={() => onChange(appendKey(value, '.', allowDecimal, currency))}
           >
             .
           </button>
@@ -161,7 +169,7 @@ export function MoneyKeypad({
               key={amount}
               type="button"
               className={`min-h-11 rounded-2xl border px-3 text-sm font-extrabold transition-colors active:scale-[0.98] ${
-                parseNumberInput(value) === amount
+                parseNumberInput(value, currency) === amount
                   ? 'border-primary bg-primary/15 text-primary'
                   : 'border-border bg-background text-foreground hover:border-primary/50'
               }`}

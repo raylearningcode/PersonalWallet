@@ -6,14 +6,17 @@ import { getTags, addTag, getTransactionTags, addTagToTransaction, removeTagFrom
 import { Plus, X } from 'lucide-react'
 import { toast } from 'sonner'
 
-export function TransactionTagsEditor({ transactionId }: { transactionId: string }) {
+export function TransactionTagsEditor({ owner, transactionId, onChange }: { owner: string; transactionId: string; onChange: () => void }) {
   const [showAddTag, setShowAddTag] = useState(false)
   const [newTagName, setNewTagName] = useState('')
   const [newTagColor, setNewTagColor] = useState(getDefaultTagColors()[0])
-  // Bumped after each mutation so tag lists (read from localStorage) re-render
-  const [refreshKey, setRefreshKey] = useState(0)
-  const allTags = useMemo(() => getTags(), [refreshKey])
-  const txTags = useMemo(() => getTransactionTags(transactionId), [transactionId, refreshKey])
+  const [allTags, setAllTags] = useState(() => getTags(owner))
+  const [txTags, setTxTags] = useState(() => getTransactionTags(owner, transactionId))
+  function refresh() {
+    setAllTags(getTags(owner))
+    setTxTags(getTransactionTags(owner, transactionId))
+    onChange()
+  }
   const availableTags = useMemo(() => allTags.filter(t => !txTags.some(tx => tx.id === t.id)), [allTags, txTags])
 
   const handleAddTag = () => {
@@ -22,15 +25,15 @@ export function TransactionTagsEditor({ transactionId }: { transactionId: string
       return
     }
     try {
-      const tag = addTag(newTagName.trim(), newTagColor)
-      if (!addTagToTransaction(transactionId, tag.id)) {
+      const tag = addTag(owner, newTagName.trim(), newTagColor)
+      if (!addTagToTransaction(owner, transactionId, tag.id)) {
         toast.error('Failed to add tag')
         return
       }
       setNewTagName('')
       setNewTagColor(getDefaultTagColors()[0])
       setShowAddTag(false)
-      setRefreshKey(k => k + 1)
+      refresh()
       toast.success(`Tag "${tag.name}" added`)
     } catch {
       toast.error('Failed to add tag')
@@ -39,11 +42,11 @@ export function TransactionTagsEditor({ transactionId }: { transactionId: string
 
   const handleRemoveTag = (tagId: string) => {
     try {
-      if (!removeTagFromTransaction(transactionId, tagId)) {
+      if (!removeTagFromTransaction(owner, transactionId, tagId)) {
         toast.error('Failed to remove tag')
         return
       }
-      setRefreshKey(k => k + 1)
+      refresh()
       toast.success('Tag removed')
     } catch {
       toast.error('Failed to remove tag')
@@ -52,11 +55,11 @@ export function TransactionTagsEditor({ transactionId }: { transactionId: string
 
   const handleQuickAddTag = (tagId: string) => {
     try {
-      if (!addTagToTransaction(transactionId, tagId)) {
+      if (!addTagToTransaction(owner, transactionId, tagId)) {
         toast.error('Failed to add tag')
         return
       }
-      setRefreshKey(k => k + 1)
+      refresh()
       toast.success('Tag added')
     } catch {
       toast.error('Failed to add tag')

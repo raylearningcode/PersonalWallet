@@ -16,6 +16,12 @@ const { mockAddTransactionMutate, mockToastError, mockToastSuccess } = vi.hoiste
 }))
 
 vi.mock('@/lib/queries', () => ({
+  useAuthSession: () => ({ data: null }),
+  useSaveGroup: () => ({ mutateAsync: async ({ parent, children }: { parent: { id: string }, children: unknown[] }) => {
+    await mockAddTransactionMutate(parent)
+    for (const row of children) await mockAddTransactionMutate(row)
+    return parent
+  } }),
   useBudgetCategories: () => ({ data: [
     { id: 'food', name: 'Food', yearly_allocated: 1200000, budget_period: 'monthly', color: '#A9F5C7' },
   ] }),
@@ -58,6 +64,8 @@ vi.mock('@/hooks/useIsDesktop', () => ({
 vi.mock('sonner', () => ({ toast: { success: mockToastSuccess, error: mockToastError } }))
 
 beforeEach(() => {
+  sessionStorage.clear()
+  localStorage.clear()
   mockAddTransactionMutate.mockClear()
   mockToastError.mockClear()
   mockToastSuccess.mockClear()
@@ -74,6 +82,24 @@ function renderPage() {
 }
 
 describe('AddTransaction validation', () => {
+  it('retains a failed draft across remounts and clears it deliberately', async () => {
+    mockAddTransactionMutate.mockRejectedValueOnce(new Error('Storage full'))
+    const view = renderPage()
+    fireEvent.change(screen.getByLabelText('Amount'), { target: { value: 'Rp50.000' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Choose wallet' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Debit card' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose category' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Food' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save transaction' }))
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith('Storage full'))
+    expect(mockToastSuccess).not.toHaveBeenCalled()
+    view.unmount()
+    renderPage()
+    expect(screen.getByLabelText('Amount')).toHaveValue('Rp50.000')
+    expect(screen.getByRole('button', { name: 'Choose wallet' })).toHaveTextContent('Debit card')
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }))
+    expect(screen.getByLabelText('Amount')).toHaveValue('')
+  })
   it('starts with empty category and wallet instead of reusing last choices', () => {
     localStorage.setItem('finpath_last_category', 'Food')
     localStorage.setItem('finpath_last_wallet', 'cash')
@@ -98,10 +124,11 @@ describe('AddTransaction validation', () => {
     expect(screen.getByRole('button', { name: 'Choose wallet' })).toHaveTextContent('Cash')
   })
 
-  it('shows split and multi-wallet controls without an advanced-details toggle', () => {
+  it('keeps split and multi-wallet controls in Details', () => {
     renderPage()
 
-    expect(screen.queryByRole('button', { name: /Advanced details/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: 'Pay from multiple wallets' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }))
     expect(screen.getByRole('switch', { name: 'Pay from multiple wallets' })).toBeInTheDocument()
     expect(screen.queryByRole('switch', { name: 'Split across categories' })).not.toBeInTheDocument()
   })
@@ -159,9 +186,9 @@ describe('AddTransaction validation', () => {
     expect(mockToastError).not.toHaveBeenCalledWith('Enter the cash amount given')
   })
 
-  it('routes cash change through a second transfer and links it to the main transaction', async () => {
+  it('keeps IDR change in its own wallet and never routes to an unrelated card', async () => {
     renderPage()
-    fireEvent.change(screen.getByLabelText('Input currency'), { target: { value: 'IDR' } })
+    expect(screen.getByText('IDR')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Choose wallet' }))
     fireEvent.click(screen.getByRole('button', { name: 'Cash' }))
     fireEvent.click(screen.getByRole('button', { name: 'Choose category' }))
@@ -172,15 +199,11 @@ describe('AddTransaction validation', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Save transaction' }))
 
-    await waitFor(() => expect(mockAddTransactionMutate).toHaveBeenCalledTimes(2))
-    expect(mockAddTransactionMutate.mock.calls[1][0]).toMatchObject({
-      type: 'transfer',
-      category: 'Transfer',
-      transfer_wallet_id: 'card',
-      linked_transaction_id: 'tx1',
-      is_system_generated: true,
+    await waitFor(() => expect(mockAddTransactionMutate).toHaveBeenCalledTimes(1))
+    expect(mockAddTransactionMutate.mock.calls[0][0]).toMatchObject({
+      type: 'expense', wallet_id: 'cash', amount: 100, cash_tendered: 200, transfer_wallet_id: null,
     })
-    expect(mockToastSuccess.mock.calls[0][0]).toBe('Cash payment saved · change routed')
+    expect(mockToastSuccess.mock.calls[0][0]).toBe('Transaction added')
   })
 
   it('lets a new transfer include a transfer fee', async () => {
@@ -189,13 +212,14 @@ describe('AddTransaction validation', () => {
         <AddTransaction />
       </MemoryRouter>
     )
-    fireEvent.change(screen.getByLabelText('Input currency'), { target: { value: 'IDR' } })
+    expect(screen.getByText('IDR')).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Amount'), { target: { value: '100000' } })
     fireEvent.click(screen.getByRole('button', { name: 'Choose from wallet' }))
     fireEvent.click(screen.getByRole('button', { name: 'Bank account' }))
     fireEvent.click(screen.getByRole('button', { name: 'Choose to wallet' }))
     fireEvent.click(screen.getByRole('button', { name: 'Cash' }))
 
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }))
     expect(screen.getByRole('switch', { name: 'Add transfer fee' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('switch', { name: 'Add transfer fee' }))
     fireEvent.change(screen.getByLabelText('Transfer fee amount'), { target: { value: '2500' } })
@@ -215,7 +239,7 @@ describe('AddTransaction validation', () => {
       category: 'Transfer Fee',
       wallet_id: 'bank',
       amount: 2500,
-      linked_transaction_id: 'tx1',
+      linked_transaction_id: mockAddTransactionMutate.mock.calls[0][0].id,
       is_system_generated: true,
     })
   })

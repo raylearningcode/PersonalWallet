@@ -17,7 +17,7 @@ vi.mock('@/lib/currency', () => ({
 }))
 
 const wallets: Wallet[] = [
-  { id: 'notes', name: 'Notes wallet', type: 'cash', balance: 5000, currency: 'TWD', cash_role: 'notes' },
+  { id: 'notes', name: 'Notes wallet', type: 'cash', balance: 5000, currency: 'TWD', cash_role: 'notes', default_change_wallet_id: 'coins' },
   { id: 'coins', name: 'Coin pouch', type: 'cash', balance: 120, currency: 'TWD', cash_role: 'coins' },
 ]
 
@@ -30,14 +30,14 @@ function renderAssistant(props?: Partial<ComponentProps<typeof CashChangeAssista
         walletId="notes"
         inputCurrency="TWD"
         amount="750"
-        changeBillsWalletId=""
-        changeCoinsWalletId="coins"
+        tender={{ bills: '1000', coins: '', billsBack: '' }}
+        walletBalances={new Map()}
+        setTender={vi.fn()}
         wallets={wallets}
-        category="Food"
+
         setCashEnabled={vi.fn()}
         setCashTendered={vi.fn()}
-        setChangeBillsWalletId={vi.fn()}
-        setChangeCoinsWalletId={vi.fn()}
+
         {...props}
       />
     </MemoryRouter>
@@ -58,7 +58,8 @@ describe('CashChangeAssistant balance preview', () => {
   })
 
   it('shows full tendered leaving the selected wallet when all change routes away', () => {
-    renderAssistant({ changeBillsWalletId: 'coins' })
+    localStorage.setItem('finpath_cash_fifty_routing', 'all-coins')
+    renderAssistant()
 
     expect(screen.getByText('NT$5,000 → NT$4,000')).toBeInTheDocument()
     expect(screen.getByText('NT$120 → NT$370')).toBeInTheDocument()

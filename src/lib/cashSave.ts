@@ -2,24 +2,14 @@ import type { SplitPortion, Transaction, WalletSplit } from '@/types'
 import { parseNumberInput } from '@/lib/numberInput'
 import { splitChangeByPolicy, getFiftyCoinRouting } from '@/lib/cashChange'
 
-const TOLERANCE = 0.01
-
-function sumValidAmounts(rows: { amount: string }[]): { total: number; validCount: number } {
-  let total = 0
-  let validCount = 0
-  for (const r of rows) {
-    const n = parseNumberInput(r.amount)
-    if (Number.isFinite(n) && n > 0) { total += n; validCount += 1 }
-  }
-  return { total, validCount }
-}
-
 function validatePortionSum(total: number, rows: { amount: string }[], currency: string, label: string): string | null {
-  const { total: sum, validCount } = sumValidAmounts(rows)
-  if (validCount < 2) return `Enter at least 2 ${label} amounts`
-  const diff = total - sum
-  const tolerance = currency === 'IDR' ? 0 : TOLERANCE
-  if (Math.abs(diff) > tolerance) {
+  const amounts = rows.map(r => parseNumberInput(r.amount, currency))
+  if (amounts.filter(n => n > 0).length < 2) return `Enter at least 2 ${label} amounts`
+  if (amounts.some(n => !n)) return `Check each ${label} amount`
+  const scale = currency === 'IDR' ? 1 : 100
+  const sum = amounts.reduce((value, n) => value + Math.round(n * scale), 0)
+  const diff = (Math.round(total * scale) - sum) / scale
+  if (diff !== 0) {
     return diff > 0
       ? `${label} amounts are ${currency} ${formatShort(diff)} short of the total`
       : `${label} amounts are ${currency} ${formatShort(Math.abs(diff))} over the total`
@@ -47,7 +37,7 @@ export function buildSplitPortions(
   toBase: (n: number, c: string) => number,
 ): SplitPortion[] {
   return portions
-    .map(p => ({ category: p.category, amount: toBase(parseNumberInput(p.amount), currency) }))
+    .map(p => ({ category: p.category, amount: toBase(parseNumberInput(p.amount, currency), currency) }))
     .filter(p => p.amount > 0)
 }
 
@@ -57,7 +47,7 @@ export function buildWalletSplits(
   toBase: (n: number, c: string) => number,
 ): WalletSplit[] {
   return splits
-    .map(w => ({ wallet_id: w.wallet_id, amount: toBase(parseNumberInput(w.amount), currency) }))
+    .map(w => ({ wallet_id: w.wallet_id, amount: toBase(parseNumberInput(w.amount, currency), currency) }))
     .filter(w => w.amount > 0)
 }
 

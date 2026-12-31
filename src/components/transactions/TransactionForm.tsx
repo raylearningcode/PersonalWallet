@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import { Link } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -8,26 +8,30 @@ import {
   useAddTransaction,
   useUpdateTransaction,
   useDeleteTransaction,
-  useAddRecurringRule,
+  useSaveGroup,
+  useAuthSession,
   useBudgetCategories,
   useTransactions,
   useWallets,
-  useMarkReviewed,
   useUpdateRecurringRule,
 } from '@/lib/queries'
-import { CURRENCIES, useMoney } from '@/lib/currency'
-import { formatNumberInput, parseNumberInput } from '@/lib/numberInput'
+import { useMoney } from '@/lib/currency'
+import { parseNumberInput } from '@/lib/numberInput'
 import { getMerchantSuggestion, getWalletBalances } from '@/lib/financeOs'
 import { pickQuickAddWallet } from '@/lib/quickAdd'
 import { scanReceipt, isAiConfigured } from '@/lib/ai'
 import { takePhotoWithCamera, isNativeCameraAvailable } from '@/lib/camera'
-import { saveTransactionEntry, INCOME_CATEGORIES } from '@/lib/saveTransaction'
+import { saveTransactionEntry, INCOME_CATEGORIES, LAST_WALLET_KEY } from '@/lib/saveTransaction'
 import { todayLocal } from '@/lib/utils'
-import { ArrowLeft, ScanLine, Loader2, ChevronDown, Camera as CameraIcon, CheckCircle } from 'lucide-react'
+import { ArrowLeft, ScanLine, Loader2, ChevronDown, Camera as CameraIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { MoneyField } from '@/components/mobile/MoneyField'
 import { CashChangeAssistant } from '@/components/transactions/CashChangeAssistant'
-import type { Transaction } from '@/types'
+import { getActivityScope } from '@/lib/activityScope'
+import { emptyTender } from '@/lib/cashChange'
+import { idrToTwd } from '@/lib/exchange'
+import { addTagToTransaction, getTags, getTransactionTags, removeTagFromTransaction } from '@/lib/tags'
+import type { Wallet, Transaction } from '@/types'
 
 export type EntryType = 'income' | 'expense' | 'transfer'
 type PickerKind = 'category' | 'wallet' | 'fromWallet' | 'toWallet'
@@ -41,6 +45,7 @@ interface TransactionFormProps {
   variant?: 'sheet' | 'page'
   /** Edit mode: prefills from this transaction and updates it on save. */
   editTransaction?: Transaction | null
+  repeatTransaction?: Transaction | null
   /** Called after a successful save. */
   onDone: () => void
   /** Page variant: back arrow handler. */
@@ -49,178 +54,145 @@ interface TransactionFormProps {
   onNavigate?: () => void
 }
 
-export function TransactionForm({ initialType = 'expense', initialCash = false, variant = 'sheet', editTransaction = null, onDone, onBack, onNavigate }: TransactionFormProps) {
+export function TransactionForm(props: TransactionFormProps) {
+  const { data: session, isPending } = useAuthSession()
+  const { data: wallets = [], isPending: loading } = useWallets()
+  const { data: transactions = [], isPending: loadingTransactions } = useTransactions()
+  const owner = session?.user.id ?? 'guest'
+  if (isPending || loading || (props.editTransaction && loadingTransactions)) return <p>Loading payment details…</p>
+  return <Entry key={owner + (props.editTransaction?.id ?? props.repeatTransaction?.id ?? '')}
+    {...props} owner={owner} transactions={transactions}
+    wallets={wallets.filter(w => !w.archived && (!w.user_id || w.user_id === owner))} />
+}
+
+function Entry({ initialType = 'expense', initialCash = false, variant = 'sheet', editTransaction = null,
+  repeatTransaction = null, onDone, onBack, onNavigate, owner, wallets, transactions,
+}: TransactionFormProps & { owner: string; wallets: Wallet[]; transactions: Transaction[] }) {
   const money = useMoney()
   const { data: categories = [] } = useBudgetCategories()
-  const { data: wallets = [] } = useWallets()
-  const { data: transactions = [] } = useTransactions()
   const addTransaction = useAddTransaction()
   const updateTransaction = useUpdateTransaction()
   const deleteTransaction = useDeleteTransaction()
-  const addRecurringRule = useAddRecurringRule()
-  const markReviewed = useMarkReviewed()
+  const saveGroup = useSaveGroup()
   const updateRule = useUpdateRecurringRule()
-
-  const [type, setType] = useState<EntryType>(initialType)
-  const [amount, setAmount] = useState('')
-  const [inputCurrency, setInputCurrency] = useState(money.displayCurrency)
-  const [date, setDate] = useState(todayLocal)
-  const [description, setDescription] = useState('')
-  const [category, setCategory] = useState('')
-  const [walletId, setWalletId] = useState('')
-  const [transferWalletId, setTransferWalletId] = useState('')
+  const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false)
   const [scanning, setScanning] = useState(false)
-  const [showAdvanced, setShowAdvanced] = useState(true)
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [pickerSearch, setPickerSearch] = useState('')
   const [nativeCameraAvailable, setNativeCameraAvailable] = useState(false)
-
-  // Cash-change assistant state
-  const [cashEnabled, setCashEnabled] = useState(false)
-  const [cashTendered, setCashTendered] = useState('')
-  const [changeCoinsWalletId, setChangeCoinsWalletId] = useState('')
-  const [changeBillsWalletId, setChangeBillsWalletId] = useState('')
-
-  // Category splitting
-  const [splitEnabled, setSplitEnabled] = useState(false)
-  const [splitPortions, setSplitPortions] = useState<{ category: string; amount: string }[]>([])
-  // Multi-wallet payment
-  const [multiWalletEnabled, setMultiWalletEnabled] = useState(false)
-  const [walletSplits, setWalletSplits] = useState<{ wallet_id: string; amount: string }[]>([])
-  // Transfer fee (transfer type)
-  const [transferFeeEnabled, setTransferFeeEnabled] = useState(false)
-  const [transferFeeAmount, setTransferFeeAmount] = useState('')
-  // Propagate edits to the parent recurring rule
-  const [applyToRule, setApplyToRule] = useState(false)
-
-  // Whether the initialCash enablement has already been applied (open-once
-  // semantics) — wallet changes must never force cash back on and fight the
-  // user's manual toggle.
-  const initialCashAppliedRef = useRef(false)
-
   const receiptInputRef = useRef<HTMLInputElement>(null)
 
-  useEffect(() => {
-    setInputCurrency(money.displayCurrency)
-  }, [money.displayCurrency])
+  const template = editTransaction ?? repeatTransaction
+  const previous = useMemo(() => editTransaction ? [editTransaction, ...transactions.filter(tx =>
+    tx.linked_transaction_id === editTransaction.id && tx.is_system_generated)] : undefined, [editTransaction, transactions])
+  const originalTender = editTransaction?.cash_tendered && editTransaction.amount
+    ? String(Number((editTransaction.cash_tendered * editTransaction.original_amount / editTransaction.amount).toFixed(editTransaction.original_currency === 'IDR' ? 0 : 2))) : ''
+  const defaultType = template?.type === 'recurring' ? 'expense' : template?.type ?? initialType
+  const keyFor = (t: EntryType) => `finpath_draft:${owner}:${template ? (editTransaction ? 'edit:' : 'repeat:') + template.id : t}`
+  const [recent] = useState(() => {
+    const ids = new Set<string>()
+    const names = new Set<string>()
+    for (const tx of transactions) {
+      if (tx.is_system_generated) continue
+      if (tx.wallet_id) ids.add(tx.wallet_id)
+      if (tx.type === 'expense') names.add(tx.category)
+      if (ids.size >= 3 && names.size >= 4) break
+    }
+    return { ids: [...ids].slice(0, 3), names: [...names].slice(0, 4) }
+  })
 
+  function blank(t: EntryType) {
+    const last = localStorage.getItem(`${LAST_WALLET_KEY}:${owner}`)
+    const scoped = getActivityScope(owner).wallet
+    const picked = initialCash ? pickQuickAddWallet(wallets, last, true) :
+      wallets.find(w => w.id === scoped) ?? wallets.find(w => w.id === last)
+    return {
+      type: t, date: todayLocal(), amount: '', description: '', category: '',
+      walletId: picked?.id ?? '', transferWalletId: '',
+      inputCurrency: picked?.currency ?? (wallets.every(w => w.currency === wallets[0]?.currency) ? wallets[0]?.currency : undefined) ?? money.baseCurrency,
+      showAdvanced: false, applyToRule: false,
+      cashEnabled: initialCash && picked?.type === 'cash', cashTendered: '', tender: emptyTender,
+      splitEnabled: false, splitPortions: [] as { category: string; amount: string }[],
+      multiWalletEnabled: false, walletSplits: [] as { wallet_id: string; amount: string }[],
+      transferFeeEnabled: false, transferFeeAmount: '',
+      rate: localStorage.getItem(`finpath_rate_idr:${owner}`) ?? '', tagIds: [] as string[],
+    }
+  }
+  type Draft = ReturnType<typeof blank>
+  function restore(t: EntryType): Draft {
+    const initial = blank(t)
+    try {
+      const saved = sessionStorage.getItem(keyFor(t))
+      if (saved) return { ...initial, ...JSON.parse(saved) }
+    } catch { /* session storage may be disabled */ }
+    if (!template) return initial
+    const receipt = editTransaction?.cash_receipt
+    const fee = previous?.find(tx => tx.category === 'Transfer Fee')
+    const portions = template.split_portions ?? []
+    const allocations = receipt ? [] : template.wallet_splits ?? []
+    const notes = wallets.find(w => w.cash_role === 'notes' &&
+      (w.id === template.wallet_id || w.default_change_wallet_id === template.wallet_id || template.wallet_splits?.some(part => part.wallet_id === w.id)))
+    return {
+      ...initial, amount: String(template.original_amount ?? template.amount),
+      description: template.description, inputCurrency: template.original_currency,
+      category: template.category, walletId: (receipt && notes?.id) || template.wallet_id || allocations[0]?.wallet_id || '',
+      transferWalletId: template.transfer_wallet_id ?? '', date: editTransaction?.date ?? todayLocal(),
+      cashTendered: originalTender, cashEnabled: Boolean(originalTender || receipt),
+      tender: receipt ? { bills: String(receipt.bills), coins: String(receipt.coins), billsBack: String(receipt.billsBack) }
+        : { ...emptyTender, bills: originalTender },
+      splitEnabled: Boolean(portions.length),
+      splitPortions: portions.map(p => ({ category: p.category, amount: String(p.original_amount ?? p.amount) })),
+      multiWalletEnabled: Boolean(allocations.length),
+      walletSplits: allocations.map(w => ({ wallet_id: w.wallet_id, amount: String(w.original_amount ?? w.amount) })),
+      transferFeeEnabled: !!fee, transferFeeAmount: fee ? String(fee.original_amount ?? fee.amount) : '',
+      showAdvanced: true, rate: editTransaction ? editTransaction.rate_idr_per_twd ?? '' : initial.rate,
+      tagIds: getTransactionTags(owner, template.id).map(tag => tag.id),
+    }
+  }
+  const [draft, setDraft] = useState(() => restore(defaultType))
+  const { type, amount, date, description, category, walletId, transferWalletId, inputCurrency, showAdvanced,
+    cashEnabled, cashTendered, tender, splitEnabled, splitPortions, multiWalletEnabled, walletSplits,
+    transferFeeEnabled, transferFeeAmount, applyToRule, rate, tagIds } = draft
+  const update = (changes: Partial<Draft>) => setDraft(prev => ({ ...prev, ...changes }))
+  const setAmount = (amount: string) => update({ amount })
+  const setDescription = (description: string) => update({ description })
+  const setCategory = (category: string) => update({ category })
+  const setDate = (date: string) => update({ date })
+  const setSplitPortions = (next: SetStateAction<Draft['splitPortions']>) =>
+    update({ splitPortions: typeof next === 'function' ? next(splitPortions) : next })
+  const setWalletSplits = (next: SetStateAction<Draft['walletSplits']>) =>
+    update({ walletSplits: typeof next === 'function' ? next(walletSplits) : next })
+  const setTransferFeeAmount = (transferFeeAmount: string) => update({ transferFeeAmount })
+
+  const draftKey = keyFor(type)
+  const cleared = useRef(false)
+  useEffect(() => {
+    if (cleared.current) { cleared.current = false; return }
+    if (!draft.amount && !draft.description && !draft.category && !draft.transferFeeAmount && !draft.cashTendered && !draft.tender.bills && !draft.walletId) return
+    try { sessionStorage.setItem(draftKey, JSON.stringify(draft)) }
+    catch { toast.error('Draft storage unavailable. Keep this form open.') }
+  }, [draft, draftKey])
   useEffect(() => {
     isNativeCameraAvailable().then(setNativeCameraAvailable).catch(() => setNativeCameraAvailable(false))
   }, [])
-
-  // One-shot: when opened in cash mode, pick a cash wallet and enable cash
-  // tracking only if the picked wallet is actually a cash wallet — the switch
-  // UI (showCashAssistant) requires one, so enabling cash for any other wallet
-  // would trap every save behind "Enter the cash amount given".
-  useEffect(() => {
-    if (!initialCash || wallets.length === 0) return
-    const picked = pickQuickAddWallet(wallets, null, true)
-    if (!walletId) setWalletId(picked?.id ?? '')
-    const selected = wallets.find(w => w.id === walletId)
-    if (!initialCashAppliedRef.current && selected?.type === 'cash') {
-      initialCashAppliedRef.current = true
-      setCashEnabled(true)
-    }
-    const coinsWallet = wallets.find(w => w.cash_role === 'coins')
-    const billsWallet = wallets.find(w => w.cash_role === 'notes' || w.cash_role === 'mixed')
-    const otherWallets = wallets.filter(w => w.id !== walletId)
-    setChangeCoinsWalletId(coinsWallet?.id ?? otherWallets[0]?.id ?? '')
-    setChangeBillsWalletId(billsWallet?.id ?? '')
-  }, [initialCash, wallets, walletId])
-
-  // One-shot edit prefill: runs after the restore effects so the transaction's
-  // own values win over last-used defaults.
-  const prefillAppliedRef = useRef(false)
-  useEffect(() => {
-    if (!editTransaction || prefillAppliedRef.current) return
-    prefillAppliedRef.current = true
-    const t = editTransaction
-    const origCurrency = t.original_currency ?? money.displayCurrency
-    setType(t.type === 'income' || t.type === 'transfer' ? t.type : 'expense')
-    setDescription(t.description)
-    setAmount(String(t.original_amount ?? t.amount))
-    setInputCurrency(origCurrency)
-    setDate(t.date)
-    setCategory(t.category)
-    setWalletId(t.wallet_id ?? wallets[0]?.id ?? '')
-    setTransferWalletId(t.transfer_wallet_id ?? wallets.find(w => w.id !== t.wallet_id)?.id ?? '')
-    if (t.cash_tendered && t.cash_tendered > 0) {
-      setCashEnabled(true)
-      setCashTendered(formatNumberInput(Math.round(money.fromBase(t.cash_tendered, origCurrency))))
-      const linked = transactions.filter(tx => tx.linked_transaction_id === t.id && tx.is_system_generated)
-      setChangeBillsWalletId(linked.find(tx => tx.description?.startsWith('Change bills'))?.transfer_wallet_id ?? '')
-      setChangeCoinsWalletId(
-        linked.find(tx => tx.description?.startsWith('Change coins'))?.transfer_wallet_id
-        ?? linked.find(tx => tx.description?.startsWith('Change'))?.transfer_wallet_id
-        ?? ''
-      )
-    }
-    if (t.split_portions && t.split_portions.length > 0) {
-      setSplitEnabled(true)
-      setSplitPortions(t.split_portions.map(p => ({ category: p.category, amount: formatNumberInput(money.fromBase(p.amount, origCurrency)) })))
-    }
-    if (t.wallet_splits && t.wallet_splits.length > 0) {
-      setMultiWalletEnabled(true)
-      setWalletSplits(t.wallet_splits.map(w => ({ wallet_id: w.wallet_id, amount: formatNumberInput(money.fromBase(w.amount, origCurrency)) })))
-    }
-    const fee = transactions.find(tx => tx.linked_transaction_id === t.id && tx.category === 'Transfer Fee' && tx.is_system_generated)
-    if (fee) {
-      setTransferFeeEnabled(true)
-      setTransferFeeAmount(String(fee.original_amount ?? fee.amount))
-    }
-  }, [editTransaction, money, transactions, wallets])
 
   const merchantSuggestion = useMemo(
     () => type === 'transfer' ? null : getMerchantSuggestion(description, transactions),
     [description, transactions, type]
   )
-  const liveWalletBalances = useMemo(() => getWalletBalances(wallets, transactions), [transactions, wallets])
-  const previousCashTransactions = useMemo(() => {
-    if (!editTransaction) return []
-    return [
-      editTransaction,
-      ...transactions.filter(tx =>
-        tx.linked_transaction_id === editTransaction.id &&
-        tx.is_system_generated &&
-        tx.type === 'transfer' &&
-        tx.category === 'Transfer'
-      ),
-    ]
-  }, [editTransaction, transactions])
-
-  const selectedWallet = wallets.find(w => w.id === walletId) ?? null
-  const selectedTransferWallet = wallets.find(w => w.id === transferWalletId) ?? null
-  const showCashAssistant = type === 'expense' && selectedWallet?.type === 'cash'
-  const showTransferFee =
-    type === 'transfer' &&
-    (Boolean(editTransaction) || selectedWallet?.type === 'bank' || selectedTransferWallet?.type === 'bank')
-
-  const cannotSaveTransfer =
-    type === 'transfer' &&
-    (wallets.length < 2 || !walletId || !transferWalletId || walletId === transferWalletId)
-
+  const liveWalletBalances = useMemo(() => getWalletBalances(wallets, previous
+    ? transactions.filter(tx => !previous.some(p => p.id === tx.id)) : transactions), [transactions, wallets, previous])
+  const selectedWallet = wallets.find(w => w.id === walletId)
+  const selectedTransferWallet = wallets.find(w => w.id === transferWalletId)
+  const showCashAssistant = type === 'expense' && !multiWalletEnabled && selectedWallet?.type === 'cash' && selectedWallet.cash_role !== 'digital_cash'
+  const showTransferFee = type === 'transfer' && (Boolean(editTransaction) || selectedWallet?.type === 'bank' || selectedTransferWallet?.type === 'bank')
+  const cannotSaveTransfer = type === 'transfer' && (wallets.length < 2 || !walletId || !transferWalletId || walletId === transferWalletId)
+  const price = parseNumberInput(amount, inputCurrency)
   const reset = () => {
-    setType('expense')
-    setAmount('')
-    setInputCurrency(money.displayCurrency)
-    setDate(todayLocal())
-    setDescription('')
-    setCategory('')
-    setWalletId('')
-    setTransferWalletId('')
-    setShowAdvanced(true)
-    setPicker(null)
-    setPickerSearch('')
-    setCashEnabled(false)
-    setCashTendered('')
-    setChangeCoinsWalletId('')
-    setChangeBillsWalletId('')
-    setSplitEnabled(false)
-    setSplitPortions([])
-    setMultiWalletEnabled(false)
-    setWalletSplits([])
-    setTransferFeeEnabled(false)
-    setTransferFeeAmount('')
+    cleared.current = true
+    sessionStorage.removeItem(draftKey)
+    setDraft(blank(type))
   }
 
   const handleReceiptImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -283,79 +255,71 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
     }
   }
 
-  const handleSave = async (): Promise<boolean> => {
-    return saveTransactionEntry({
-      type, amount, inputCurrency, date, description, category, walletId, transferWalletId,
-      cannotSaveTransfer,
-      cashEnabled, cashTendered, showCashAssistant,
-      changeBillsWalletId, changeCoinsWalletId,
-      splitEnabled, splitPortions,
-      multiWalletEnabled, walletSplits,
-      toBase: money.toBase,
-      addTransaction: addTransaction.mutateAsync,
-      updateTransaction: updateTransaction.mutateAsync,
-      deleteTransaction: deleteTransaction.mutateAsync,
-      editId: editTransaction?.id,
-      editPreserve: editTransaction ? {
-        recurring_rule_id: editTransaction.recurring_rule_id ?? null,
-        recurring_due_date: editTransaction.recurring_due_date ?? null,
-      } : undefined,
-      editCleanup: editTransaction ? {
-        prevLinkedId: editTransaction.linked_transaction_id ?? null,
-        linkedTxIds: transactions.filter(tx => tx.linked_transaction_id === editTransaction.id && tx.is_system_generated).map(tx => tx.id),
-        feeTxIds: transactions.filter(tx => tx.linked_transaction_id === editTransaction.id && tx.category === 'Transfer Fee' && tx.is_system_generated).map(tx => tx.id),
-      } : undefined,
-      transferFeeEnabled, transferFeeAmount,
-      editRuleId: applyToRule && editTransaction?.recurring_rule_id ? editTransaction.recurring_rule_id : undefined,
-      updateRule: applyToRule ? updateRule.mutateAsync : undefined,
-      onDone,
-    })
+  const handleSave = async () => {
+    if (savingRef.current) return
+    savingRef.current = true
+    setSaving(true)
+    try {
+      const saved = await saveTransactionEntry({
+        ...draft, owner, wallets, previous, originalTender, baseCurrency: money.baseCurrency,
+        cannotSaveTransfer, showCashAssistant,
+        changeBillsWalletId: '', changeCoinsWalletId: '',
+        toBase: money.toBase,
+        saveGroup: owner === 'guest' || import.meta.env.VITE_TRAVEL_WRITES === 'true' ? saveGroup.mutateAsync : undefined,
+        addTransaction: addTransaction.mutateAsync,
+        updateTransaction: updateTransaction.mutateAsync,
+        deleteTransaction: deleteTransaction.mutateAsync,
+        editId: editTransaction?.id,
+        editPreserve: editTransaction ? {
+          recurring_rule_id: editTransaction.recurring_rule_id ?? null,
+          recurring_due_date: editTransaction.recurring_due_date ?? null,
+        } : undefined,
+        editRuleId: applyToRule && editTransaction?.recurring_rule_id ? editTransaction.recurring_rule_id : undefined,
+        updateRule: applyToRule ? updateRule.mutateAsync : undefined,
+        onDone: id => {
+          try {
+            sessionStorage.removeItem(draftKey)
+            const current = getTransactionTags(owner, id)
+            const removed = current.filter(tag => !tagIds.includes(tag.id))
+            if (removed.some(tag => !removeTagFromTransaction(owner, id, tag.id)) ||
+              tagIds.some(tagId => !addTagToTransaction(owner, id, tagId))) toast.error('Payment saved. Check your tags.')
+          } catch { toast.error('Payment saved. Check tags and clear the draft.') }
+          onDone()
+        },
+      })
+      if (!saved) update({ showAdvanced: true })
+    } finally {
+      savingRef.current = false
+      setSaving(false)
+    }
   }
 
   const changeType = (t: EntryType) => {
-    setType(t)
-    setCategory('')
-    setWalletId('')
-    setTransferWalletId('')
-    setCashEnabled(false)
-    setCashTendered('')
-    setSplitEnabled(false)
-    setMultiWalletEnabled(false)
-    setTransferFeeEnabled(false)
-    setTransferFeeAmount('')
+    if (type === t) return
+    if (!template) {
+      const next = restore(t)
+      setDraft(next)
+    } else {
+      update({ type: t, category: '', cashEnabled: false, splitEnabled: false, multiWalletEnabled: false, transferFeeEnabled: false })
+    }
   }
 
   const changeWallet = (id: string) => {
-    setWalletId(id)
-    setCashEnabled(false)
-    setCashTendered('')
-    setSplitEnabled(false)
-    setMultiWalletEnabled(false)
-    if (type === 'transfer') {
-      const nextFrom = wallets.find(w => w.id === id)
-      if (nextFrom?.type !== 'bank' && selectedTransferWallet?.type !== 'bank') {
-        setTransferFeeEnabled(false)
-        setTransferFeeAmount('')
-      }
-    }
-  }
-
-  const changeTransferWallet = (id: string, direction: 'from' | 'to') => {
-    if (direction === 'from') setWalletId(id)
-    else setTransferWalletId(id)
-    const nextFrom = direction === 'from' ? wallets.find(w => w.id === id) : selectedWallet
-    const nextTo = direction === 'to' ? wallets.find(w => w.id === id) : selectedTransferWallet
-    if (nextFrom?.type !== 'bank' && nextTo?.type !== 'bank' && !editTransaction) {
-      setTransferFeeEnabled(false)
-      setTransferFeeAmount('')
-    }
+    if (id === walletId) return
+    const currency = wallets.find(w => w.id === id)?.currency
+    if (!currency) return
+    const changingUnits = currency !== inputCurrency
+    if (changingUnits && amount) toast.info('Currency changed. Enter the amount in ' + currency + '.')
+    update({
+      walletId: id, inputCurrency: currency, cashEnabled: false, cashTendered: '', tender: emptyTender,
+      multiWalletEnabled: false, walletSplits: [],
+      ...(changingUnits && { amount: '', splitPortions: [], splitEnabled: false, transferFeeAmount: '', transferFeeEnabled: false }),
+    })
   }
 
   const title = editTransaction
     ? 'Edit transaction'
-    : showAdvanced
-      ? 'New transaction'
-      : type === 'transfer' ? 'Transfer money'
+    : type === 'transfer' ? 'Transfer money'
       : type === 'income' ? 'Add income'
       : cashEnabled ? 'Cash payment'
       : 'Add expense'
@@ -367,6 +331,7 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
           key={t}
           type="button"
           aria-label={t[0].toUpperCase() + t.slice(1)}
+          aria-pressed={t === type}
           onClick={() => changeType(t)}
           className={`rounded-full ${compact ? 'px-4 py-1.5 text-sm' : 'px-5 py-2 text-sm'} font-extrabold capitalize transition-colors ${
             type === t ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground'
@@ -422,7 +387,8 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
     const categoryOptions = type === 'income'
       ? INCOME_CATEGORIES.map(c => ({ key: c, label: c, value: c, meta: '' }))
       : categories.map(c => ({ key: c.id, label: `${c.icon ? `${c.icon} ` : ''}${c.name}`, value: c.name, meta: c.yearly_allocated > 0 ? 'Budgeted' : '' }))
-    const walletOptions = wallets.map(w => ({ key: w.id, label: w.name, value: w.id, meta: w.type.replace('_', ' ') }))
+    const rank = (id: string) => recent.ids.includes(id) ? recent.ids.indexOf(id) : 3
+    const walletOptions = [...wallets].sort((a, b) => rank(a.id) - rank(b.id)).map(w => ({ key: w.id, label: w.name, value: w.id, meta: w.currency + ' · ' + w.type.replace('_', ' ') }))
     const options = (isCategory ? categoryOptions : walletOptions).filter(option =>
       option.label.toLowerCase().includes(pickerSearch.trim().toLowerCase())
     )
@@ -459,8 +425,8 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
                 onClick={() => {
                   if (picker === 'category') setCategory(option.value)
                   if (picker === 'wallet') changeWallet(option.value)
-                  if (picker === 'fromWallet') changeTransferWallet(option.value, 'from')
-                  if (picker === 'toWallet') changeTransferWallet(option.value, 'to')
+                  if (picker === 'fromWallet') changeWallet(option.value)
+                  if (picker === 'toWallet') update({ transferWalletId: option.value })
                   setPicker(null)
                 }}
                 className="flex w-full items-center justify-between gap-3 rounded-2xl border border-border/70 bg-secondary/70 p-4 text-left transition-colors hover:border-primary/30 hover:bg-primary/5"
@@ -540,12 +506,12 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
 
   const saveBar = () => {
     const needsWallet = wallets.length === 0
-    const needsCategory = type === 'expense' && categories.length === 0 && (variant === 'page' || !showAdvanced)
+    const needsCategory = type === 'expense' && categories.length === 0
     return (
       <div
         className={
           variant === 'page'
-            ? 'fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-background px-4 pt-3 lg:hidden'
+            ? 'fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-background px-4 pt-3'
             : 'sticky bottom-0 -mx-5 bg-background px-5 pb-safe-4 pt-3'
         }
         style={variant === 'page' ? { paddingBottom: 'env(safe-area-inset-bottom, 12px)' } : undefined}
@@ -568,26 +534,15 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
           </Link>
         ) : (
           <>
-            {editTransaction?.needs_review && (
-              <Button
-                className="mb-2 w-full gap-2 bg-[#FFCF73] font-extrabold text-background hover:bg-[#FFCF73]/90"
-                onClick={async () => {
-                  const ok = await handleSave()
-                  if (ok) await markReviewed.mutateAsync(editTransaction.id)
-                }}
-              >
-                <CheckCircle className="h-4 w-4" />
-                Mark reviewed & save
-              </Button>
-            )}
+
             <Button
               className="h-14 w-full text-base font-extrabold"
               onClick={handleSave}
               disabled={
                 addTransaction.isPending ||
                 updateTransaction.isPending ||
-                addRecurringRule.isPending ||
-                parseNumberInput(amount) <= 0 ||
+                saving ||
+                price <= 0 ||
                 cannotSaveTransfer
               }
             >
@@ -599,147 +554,55 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
     )
   }
 
-  // —— Quick mode ——
-  const quickSections = (
+  const isRupiah = inputCurrency === 'IDR'
+  const needsRate = isRupiah && money.baseCurrency === 'TWD'
+  const reporting = editTransaction?.original_amount === price ? editTransaction.amount : idrToTwd(price, rate)
+  const tags = getTags(owner)
+  const sections = (
     <>
-      {variant === 'sheet' && <div className="flex justify-center">{typeToggle(true)}</div>}
-
-      {/* Big amount card */}
-      <div className="rounded-[1.4rem] border border-border bg-card px-4 pb-4 pt-3 text-center">
+      <div className="flex justify-center">{typeToggle(true)}</div>
+      <div className="rounded-2xl border border-border bg-card p-3">
         <div className="flex items-center justify-center gap-2">
-          {variant === 'page' ? (
-            <select
-              aria-label="Input currency"
-              className="cursor-pointer rounded-full border-0 bg-transparent text-lg font-bold text-muted-foreground outline-none"
-              value={inputCurrency}
-              onChange={e => { e.stopPropagation(); setInputCurrency(e.target.value) }}
-              onClick={e => e.stopPropagation()}
-            >
-              {CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}
-            </select>
-          ) : (
-            <span className="text-xl font-bold text-muted-foreground">{inputCurrency}</span>
-          )}
-          <MoneyField
-            value={amount}
-            onChange={setAmount}
-            currency={inputCurrency}
-            ariaLabel="Amount"
-            className={`h-16 cursor-pointer border-0 bg-transparent text-center text-4xl font-extrabold shadow-none focus-visible:ring-0 ${variant === 'page' ? 'w-48' : 'w-44'}`}
-            keypadDoneLabel="Confirm amount"
-          />
+          <span className="text-sm font-bold text-muted-foreground">{inputCurrency}</span>
+          <MoneyField autoFocus={!template} value={amount} onChange={setAmount} currency={inputCurrency} ariaLabel="Amount"
+            className="h-14 w-full max-w-56 border-0 bg-transparent text-center text-3xl font-extrabold shadow-none" />
         </div>
-        <Input
-          aria-label="Date"
-          className="mx-auto mt-3 max-w-[190px] rounded-full bg-secondary text-center text-sm"
-          type="date"
-          value={date}
-          onChange={e => setDate(e.target.value)}
-          onClick={variant === 'page' ? e => e.stopPropagation() : undefined}
-        />
-      </div>
-
-      {/* Page: merchant + scan row (sheet has this in advanced mode only) */}
-      {variant === 'page' && (
-        <div>
-          <Label className="text-sm font-bold text-foreground">
-            {type === 'transfer' ? 'Transfer note' : 'Merchant / note'}
-          </Label>
-          <div className="mt-2 flex items-center gap-2">
-            <Input
-              aria-label={type === 'transfer' ? 'Transfer note' : 'Merchant name'}
-              className="flex-1 bg-secondary"
-              value={description}
-              onChange={e => setDescription(e.target.value)}
-              placeholder={type === 'transfer' ? 'Optional note' : 'Merchant name (optional)'}
-            />
-            <button
-              type="button"
-              aria-label="Scan receipt"
-              onClick={() => receiptInputRef.current?.click()}
-              disabled={scanning}
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-border bg-secondary text-muted-foreground transition-colors hover:text-primary disabled:opacity-50"
-            >
-              {scanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanLine className="h-4 w-4" />}
-            </button>
-            <input
-              ref={receiptInputRef}
-              type="file"
-              accept="image/*"
-              capture="environment"
-              className="hidden"
-              onChange={handleReceiptImage}
-            />
+        {amount && !price && <p role="alert" className="text-center text-xs text-destructive">Enter a positive {isRupiah ? 'whole rupiah' : inputCurrency} amount</p>}
+        {isRupiah && price > 0 && <p className="break-words text-center text-sm font-bold">Rp{price.toLocaleString('id-ID')}</p>}
+        {needsRate && (
+          <div className="mt-2 text-sm">
+            {(!editTransaction || rate) && <label>IDR per NT$1
+              <Input inputMode="decimal" value={rate} readOnly={!!editTransaction}
+                onChange={e => update({ rate: e.target.value })} />
+            </label>}
+            <p>{reporting == null ? 'A fixed rate is required' : 'Reporting amount · NT$' + reporting.toFixed(2)}</p>
           </div>
-          {merchantSuggestion && (
-            <button
-              type="button"
-              className="mt-2 rounded-full border border-border bg-secondary px-3 py-1.5 text-xs font-bold text-primary"
-              onClick={() => {
-                setCategory(merchantSuggestion.category)
-                if (merchantSuggestion.wallet_id) setWalletId(merchantSuggestion.wallet_id)
-                setType(
-                  merchantSuggestion.type === 'income' || merchantSuggestion.type === 'transfer'
-                    ? merchantSuggestion.type
-                    : 'expense'
-                )
-              }}
-            >
-              Use suggestion: {merchantSuggestion.category}
-            </button>
-          )}
+        )}
+      </div>
+      {categoryChips()}
+      {type === 'expense' && !picker && (
+        <div className="flex flex-wrap gap-1">
+          {recent.names.filter(name => categories.some(c => c.name === name)).map(name =>
+            <button key={name} type="button" aria-pressed={category === name}
+              className="rounded-full border px-3 py-2 text-xs font-bold aria-pressed:bg-primary aria-pressed:text-primary-foreground"
+              onClick={() => setCategory(name)}>{name}</button>)}
         </div>
       )}
-
-      {categoryChips()}
       {walletSection()}
-
-      {/* Sheet: plain note input */}
-      {variant === 'sheet' && (
-        <Input
-          aria-label="Description"
-          className="bg-secondary"
-          value={description}
-          onChange={e => setDescription(e.target.value)}
-          placeholder="Note (optional)"
-        />
+      {showCashAssistant && (
+        <CashChangeAssistant {...{ cashEnabled, cashTendered, walletId, inputCurrency, amount, wallets, tender }}
+          walletBalances={liveWalletBalances} setCashEnabled={v => update({ cashEnabled: v })}
+          setCashTendered={v => update({ cashTendered: v })} setTender={v => update({ tender: v })} onClose={onNavigate} />
       )}
-
-      {/* Toggle to advanced */}
-      <button
-        type="button"
-        onClick={() => setShowAdvanced(true)}
-        className="flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold text-muted-foreground hover:text-foreground"
-      >
-        <ChevronDown className="h-3.5 w-3.5" />
-        Advanced details
+      <button type="button" aria-expanded={showAdvanced} onClick={() => update({ showAdvanced: !showAdvanced })}
+        className="flex min-h-11 w-full items-center justify-center gap-1 text-sm font-bold">
+        Details <ChevronDown className="h-4 w-4" />
       </button>
-    </>
-  )
-
-  // —— Advanced mode ——
-  const advancedSections = (
-    <>
-      {/* Type + Amount + Scan */}
-      <div className="rounded-[1.4rem] border border-border bg-card p-4 text-center">
-        <div className="flex justify-center">{typeToggle(false)}</div>
-        <div className="flex items-center justify-center gap-2">
-          <select
-            aria-label="Input currency"
-            className="h-11 rounded-full border border-border bg-secondary px-3 text-sm font-extrabold text-muted-foreground outline-none"
-            value={inputCurrency}
-            onChange={e => setInputCurrency(e.target.value)}
-          >
-            {CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}
-          </select>
-          <MoneyField
-            value={amount}
-            onChange={setAmount}
-            currency={inputCurrency}
-            ariaLabel="Amount"
-            className="h-14 w-44 cursor-pointer border-0 bg-transparent text-center text-3xl font-extrabold shadow-none focus-visible:ring-0"
-            keypadDoneLabel="Confirm amount"
-          />
+      {showAdvanced && <>
+        <div className="flex items-end gap-2">
+          <label className="flex-1 text-sm font-bold">Date
+            <Input aria-label="Date" type="date" value={date} onChange={e => setDate(e.target.value)} />
+          </label>
           {nativeCameraAvailable ? (
             <button
               type="button"
@@ -770,14 +633,7 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
             onChange={handleReceiptImage}
           />
         </div>
-        <Input
-          aria-label="Date"
-          className="mx-auto mt-2 max-w-[190px] rounded-full bg-secondary text-center"
-          type="date"
-          value={date}
-          onChange={e => setDate(e.target.value)}
-        />
-      </div>
+
 
       {/* Description */}
       <div>
@@ -797,12 +653,7 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
             className="mt-2 rounded-full border border-border bg-secondary px-3 py-1.5 text-xs font-bold text-primary"
             onClick={() => {
               setCategory(merchantSuggestion.category)
-              if (merchantSuggestion.wallet_id) setWalletId(merchantSuggestion.wallet_id)
-              setType(
-                merchantSuggestion.type === 'income' || merchantSuggestion.type === 'transfer'
-                  ? merchantSuggestion.type
-                  : 'expense'
-              )
+              if (merchantSuggestion.wallet_id) changeWallet(merchantSuggestion.wallet_id)
             }}
           >
             Use suggestion: {merchantSuggestion.category}
@@ -810,53 +661,10 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
         )}
       </div>
 
-      {/* Category & Wallet */}
-      {type !== 'transfer' ? (
-        <>
-          <div>
-            <Label className="text-sm font-bold text-foreground">Category</Label>
-            {type !== 'income' && categories.length === 0 ? (
-              <Link
-                to="/budget"
-                onClick={onNavigate}
-                className="mt-2 flex h-11 items-center justify-between rounded-md border border-primary/30 bg-primary/5 px-3 text-sm font-bold text-primary hover:bg-primary/10"
-              >
-                <span>No categories yet</span>
-                <span>Set up now →</span>
-              </Link>
-            ) : (
-              <div className="mt-2">{pickerButton('Choose category', category)}</div>
-            )}
-          </div>
-          <div>
-            <Label className="text-sm font-bold text-foreground">Wallet</Label>
-            {wallets.length === 0 ? (
-              <Link
-                to="/settings"
-                onClick={onNavigate}
-                className="mt-2 flex h-11 items-center justify-between rounded-md border border-primary/30 bg-primary/5 px-3 text-sm font-bold text-primary hover:bg-primary/10"
-              >
-                <span>No wallets yet</span>
-                <span>Add one →</span>
-              </Link>
-            ) : (
-              <div className="mt-2">{pickerButton('Choose wallet', wallets.find(w => w.id === walletId)?.name ?? '')}</div>
-            )}
-          </div>
-        </>
-      ) : (
-        <div className="grid grid-cols-2 gap-2">
-          <div>
-            <Label className="text-sm font-bold text-foreground">From wallet</Label>
-            <div className="mt-2">{walletPickerButton('Choose from wallet', wallets.find(w => w.id === walletId)?.name ?? '', 'fromWallet')}</div>
-          </div>
-          <div>
-            <Label className="text-sm font-bold text-foreground">To wallet</Label>
-            <div className="mt-2">{walletPickerButton('Choose to wallet', wallets.find(w => w.id === transferWalletId)?.name ?? '', 'toWallet')}</div>
-          </div>
-        </div>
-      )}
-
+      {tags.length > 0 && <div className="flex flex-wrap gap-1">
+        {tags.map(tag => <button type="button" key={tag.id} className="rounded-full border px-3 py-2 text-xs font-bold aria-pressed:bg-primary aria-pressed:text-primary-foreground"
+          aria-pressed={tagIds.includes(tag.id)} onClick={() => update({ tagIds: tagIds.includes(tag.id) ? tagIds.filter(id => id !== tag.id) : [...tagIds, tag.id] })}>{tag.name}</button>)}
+      </div>}
       {/* —— Category splitting (expense only, advanced mode) —— */}
       {type === 'expense' && categories.length >= 2 && (
         <div className="rounded-[1.4rem] border border-border bg-card p-4">
@@ -872,7 +680,7 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
               aria-label="Split across categories"
               onClick={() => {
                 const next = !splitEnabled
-                setSplitEnabled(next)
+                update({ splitEnabled: next })
                 if (next) {
                   // Initialize with 2 empty portions
                   setSplitPortions([
@@ -924,8 +732,8 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
                 </div>
               ))}
               {(() => {
-                const total = splitPortions.reduce((s, p) => s + parseNumberInput(p.amount), 0)
-                const mainAmount = parseNumberInput(amount)
+                const total = splitPortions.reduce((s, p) => s + parseNumberInput(p.amount, inputCurrency), 0)
+                const mainAmount = parseNumberInput(amount, inputCurrency)
                 const remaining = mainAmount - total
                 return (
                   <div className="flex items-center justify-between gap-2 pt-1">
@@ -961,20 +769,10 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
               aria-label="Pay from multiple wallets"
               onClick={() => {
                 const next = !multiWalletEnabled
-                setMultiWalletEnabled(next)
+                update({ multiWalletEnabled: next, cashEnabled: false })
                 if (next) {
-                  const notesWallet = wallets.find(w => w.cash_role === 'notes' || w.cash_role === 'mixed' || w.type === 'cash')
-                  const coinsWallet = wallets.find(w => w.cash_role === 'coins' && w.id !== notesWallet?.id)
-                  const initial: { wallet_id: string; amount: string }[] = []
-                  if (notesWallet) initial.push({ wallet_id: notesWallet.id, amount: '' })
-                  if (coinsWallet) initial.push({ wallet_id: coinsWallet.id, amount: '' })
-                  if (initial.length < 2) {
-                    const others = wallets.filter(w => !initial.find(i => i.wallet_id === w.id))
-                    while (initial.length < 2 && others.length > 0) {
-                      initial.push({ wallet_id: others.shift()!.id, amount: '' })
-                    }
-                  }
-                  setWalletSplits(initial)
+                  const available = wallets.filter(w => w.currency === inputCurrency).sort((a, b) => Number(b.id === walletId) - Number(a.id === walletId))
+                  setWalletSplits(available.slice(0, 2).map(w => ({ wallet_id: w.id, amount: '' })))
                 } else { setWalletSplits([]) }
               }}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${multiWalletEnabled ? 'bg-primary' : 'bg-muted'}`}
@@ -996,7 +794,7 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
                       setWalletSplits(next)
                     }}
                   >
-                    {wallets.map(w => <option key={w.id} value={w.id}>{w.name}{w.cash_role === 'coins' ? ' → coins' : w.cash_role === 'notes' ? ' → notes' : ''}</option>)}
+                    {wallets.filter(w => w.currency === inputCurrency).map(w => <option key={w.id} value={w.id}>{w.name}{w.cash_role === 'coins' ? ' → coins' : w.cash_role === 'notes' ? ' → notes' : ''}</option>)}
                   </select>
                   <MoneyField
                     value={ws.amount}
@@ -1020,14 +818,14 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
                 </div>
               ))}
               {(() => {
-                const total = walletSplits.reduce((s, ws) => s + parseNumberInput(ws.amount), 0)
-                const mainAmount = parseNumberInput(amount)
+                const total = walletSplits.reduce((s, ws) => s + parseNumberInput(ws.amount, inputCurrency), 0)
+                const mainAmount = parseNumberInput(amount, inputCurrency)
                 const remaining = mainAmount - total
                 return (
                   <div className="flex items-center justify-between gap-2 pt-1">
                     <button
                       onClick={() => {
-                        const unused = wallets.find(w => !walletSplits.find(ws => ws.wallet_id === w.id))
+                        const unused = wallets.find(w => w.currency === inputCurrency && !walletSplits.find(ws => ws.wallet_id === w.id))
                         setWalletSplits(ws2 => [...ws2, { wallet_id: unused?.id ?? wallets[0].id, amount: '' }])
                       }}
                       className="text-xs font-bold text-primary hover:underline"
@@ -1058,7 +856,7 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
               role="switch"
               aria-checked={applyToRule}
               aria-label="Apply to recurring rule"
-              onClick={() => setApplyToRule(v => !v)}
+              onClick={() => update({ applyToRule: !applyToRule })}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${applyToRule ? 'bg-primary' : 'bg-muted'}`}
             >
               <span className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${applyToRule ? 'translate-x-6' : 'translate-x-1'}`} />
@@ -1081,7 +879,7 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
               aria-checked={transferFeeEnabled}
               aria-label="Add transfer fee"
               onClick={() => {
-                setTransferFeeEnabled(!transferFeeEnabled)
+                update({ transferFeeEnabled: !transferFeeEnabled })
                 if (transferFeeEnabled) setTransferFeeAmount('')
               }}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${transferFeeEnabled ? 'bg-primary' : 'bg-muted'}`}
@@ -1103,100 +901,19 @@ export function TransactionForm({ initialType = 'expense', initialCash = false, 
         </div>
       )}
 
+      </>}
     </>
   )
-
-  if (variant === 'page') {
-    return (
-      <div>
-        {/* ── Page header — bleed full width past AppLayout padding ── */}
-        <div className="-mx-4 -mt-2 mb-2 flex items-center gap-2 border-b border-border bg-background px-4 py-3 sm:-mx-6 sm:px-6">
-          <button
-            type="button"
-            aria-label="Go back"
-            onClick={onBack}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors active:bg-muted/40 hover:text-foreground"
-          >
-            <ArrowLeft className="h-5 w-5" />
-          </button>
-
-          {/* Type toggle (hidden in advanced mode — the advanced card has one) */}
-          <div className="flex flex-1 justify-center">
-            {showAdvanced ? null : typeToggle(true)}
-          </div>
-
-          <button
-            type="button"
-            onClick={reset}
-            className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold text-muted-foreground transition-colors active:bg-muted/40 hover:text-foreground"
-          >
-            Clear all
-          </button>
-        </div>
-
-        {/* ── Form fields ── */}
-        <div className="space-y-2 pb-28">
-          {showAdvanced ? advancedSections : quickSections}
-        </div>
-
-        {/* ── Cash-change assistant ── */}
-        {showCashAssistant && (
-          <CashChangeAssistant
-            cashEnabled={cashEnabled}
-            cashTendered={cashTendered}
-            walletId={walletId}
-            inputCurrency={inputCurrency}
-            amount={amount}
-            changeBillsWalletId={changeBillsWalletId}
-            changeCoinsWalletId={changeCoinsWalletId}
-            wallets={wallets}
-            walletBalances={liveWalletBalances}
-            previousTransactions={previousCashTransactions}
-            setCashEnabled={setCashEnabled}
-            setCashTendered={setCashTendered}
-            setChangeBillsWalletId={setChangeBillsWalletId}
-            setChangeCoinsWalletId={setChangeCoinsWalletId}
-          />
-        )}
-
-        {/* ── Fixed save button ── */}
-        {saveBar()}
-        {pickerPanel()}
-      </div>
-    )
-  }
-
   return (
     <>
-      <SheetHeader className="mb-2 text-left">
-        <SheetTitle>{title}</SheetTitle>
-      </SheetHeader>
-
-      <div className="space-y-2">
-        {showAdvanced ? advancedSections : quickSections}
-
-        {/* -- Cash-change assistant -- expense + cash wallet -- */}
-        {showCashAssistant && (
-          <CashChangeAssistant
-            cashEnabled={cashEnabled}
-            cashTendered={cashTendered}
-            walletId={walletId}
-            inputCurrency={inputCurrency}
-            amount={amount}
-            changeBillsWalletId={changeBillsWalletId}
-            changeCoinsWalletId={changeCoinsWalletId}
-            wallets={wallets}
-            walletBalances={liveWalletBalances}
-            previousTransactions={previousCashTransactions}
-            setCashEnabled={setCashEnabled}
-            setCashTendered={setCashTendered}
-            setChangeBillsWalletId={setChangeBillsWalletId}
-            setChangeCoinsWalletId={setChangeCoinsWalletId}
-            onClose={onNavigate}
-          />
-        )}
-
-        {/* —— Sticky save button —— */}
+      <div className="mb-2 flex items-center justify-between gap-2 pr-6">
+        {variant === 'page'
+          ? <button type="button" aria-label="Go back" className="p-2" onClick={onBack}><ArrowLeft className="h-5 w-5" /></button>
+          : <SheetHeader><SheetTitle>{title}</SheetTitle></SheetHeader>}
+        {!template && <button type="button" onClick={reset} className="p-2 text-xs font-bold text-muted-foreground">Clear all</button>}
+      </div>
+      <div className={variant === 'page' ? 'space-y-2 pb-28' : 'space-y-2'}>
+        {sections}
         {saveBar()}
         {pickerPanel()}
       </div>

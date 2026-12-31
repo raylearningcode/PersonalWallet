@@ -3,6 +3,7 @@ import type { Wallet } from '@/types'
 const TWD_TENDER_DENOMINATIONS = [50, 100, 200, 500, 1000]
 
 export function pickQuickAddWallet(wallets: Wallet[], lastWalletId: string | null, preferCash: boolean): Wallet | null {
+  wallets = wallets.filter(w => !w.archived && (!preferCash || w.cash_role !== 'digital_cash'))
   if (wallets.length === 0) return null
 
   if (preferCash) {

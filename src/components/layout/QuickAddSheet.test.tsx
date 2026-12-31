@@ -15,6 +15,12 @@ const { mockAddTransactionMutate, mockToastError, mockToastSuccess } = vi.hoiste
 }))
 
 vi.mock('@/lib/queries', () => ({
+  useAuthSession: () => ({ data: null }),
+  useSaveGroup: () => ({ mutateAsync: async ({ parent, children }: { parent: { id: string }, children: unknown[] }) => {
+    await mockAddTransactionMutate(parent)
+    for (const row of children) await mockAddTransactionMutate(row)
+    return parent
+  } }),
   useBudgetCategories: () => ({ data: [
     { id: 'food', name: 'Food', yearly_allocated: 1200000, budget_period: 'monthly', color: '#A9F5C7' },
     { id: 'transport', name: 'Transport', yearly_allocated: 600000, budget_period: 'monthly', color: '#FFCF73' },
@@ -64,6 +70,8 @@ vi.mock('@/lib/camera', () => ({
 vi.mock('sonner', () => ({ toast: { success: mockToastSuccess, error: mockToastError } }))
 
 beforeEach(() => {
+  sessionStorage.clear()
+  localStorage.clear()
   mockAddTransactionMutate.mockClear()
   mockToastError.mockClear()
   mockToastSuccess.mockClear()
@@ -78,10 +86,11 @@ function renderSheet() {
 }
 
 describe('QuickAddSheet keypad behavior', () => {
-  it('opens the money keypad from the amount field and closes it from confirm', () => {
+  it('focuses amount with one keypad, closes on confirm and reopens on tap', () => {
     renderSheet()
 
-    expect(screen.queryByTestId('money-keypad')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Amount')).toHaveFocus()
+    expect(screen.getAllByTestId('money-keypad')).toHaveLength(1)
 
     fireEvent.click(screen.getByLabelText('Amount'))
     expect(screen.getByTestId('money-keypad')).toBeInTheDocument()
@@ -105,6 +114,7 @@ describe('QuickAddSheet validation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cash' }))
     fireEvent.click(screen.getByRole('button', { name: 'Choose category' }))
     fireEvent.click(screen.getByRole('button', { name: 'Food' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }))
     fireEvent.click(screen.getByRole('switch', { name: 'Split across categories' }))
 
     fireEvent.click(screen.getByRole('button', { name: 'Add expense' }))
@@ -120,13 +130,14 @@ describe('QuickAddSheet validation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cash' }))
     fireEvent.click(screen.getByRole('button', { name: 'Choose category' }))
     fireEvent.click(screen.getByRole('button', { name: 'Food' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }))
     fireEvent.click(screen.getByRole('switch', { name: 'Split across categories' }))
     fireEvent.change(screen.getByLabelText('Portion 1 amount'), { target: { value: '30' } })
     fireEvent.change(screen.getByLabelText('Portion 2 amount'), { target: { value: '40' } })
 
     fireEvent.click(screen.getByRole('button', { name: 'Add expense' }))
 
-    expect(mockToastError).toHaveBeenCalledWith('portion amounts are TWD 30 short of the total')
+    expect(mockToastError).toHaveBeenCalledWith('portion amounts are IDR 30 short of the total')
     expect(mockAddTransactionMutate).not.toHaveBeenCalled()
   })
 
